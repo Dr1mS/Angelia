@@ -680,14 +680,25 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(self.lua.value("glass.shown"), 4)
         self.lua.run("for _ = 1, 20 do tick(0.01) end")
         self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8] == nil")), (4, True))
-        self.lua.run('blocked = 0 down.BACKSPACE = true tick(0.01)')
-        self.assertGreater(self.lua.value("blocked"), 0)  # the key does not close the phone too
-        self.lua.run('down = {} tick(0.01) blocked = 0 tick(0.01)')
-        self.assertEqual(self.lua.value("blocked"), 0)
         self.open_app()
         self.lua.value("screen_texts()")
         self.lua.run("unload()")
         self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8] == nil")), (4, True))
+
+    def test_key_that_closes_the_app_stops_there(self):
+        self.open_app()
+        self.lua.run('down.BACKSPACE = true press("BACKSPACE") blocked = 0 tick(0.01)')
+        self.assertGreater(self.lua.value("blocked"), 0)
+        self.lua.run('down = {} tick(0.01) blocked = 0 tick(0.01)')
+        self.assertEqual(self.lua.value("blocked"), 0)
+
+    def test_app_help_follows_the_controller(self):
+        self.open_app()
+        self.assertIn("Backspace: back", self.lua.value("screen_texts()"))
+        self.lua.run('press("pad DPAD_DOWN")')
+        self.assertIn("B: back", self.lua.value("screen_texts()"))
+        self.lua.run('press("UP")')
+        self.assertIn("Backspace: back", self.lua.value("screen_texts()"))
 
     def test_app_opened_again_at_once(self):
         self.open_app()

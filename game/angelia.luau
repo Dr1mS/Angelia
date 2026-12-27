@@ -711,7 +711,15 @@ local function set_app(open)
 end
 
 local function pressed(key, button)
-    return vise.input.just_pressed(key) or vise.input.pad_just_pressed(button)
+    if vise.input.pad_just_pressed(button) then
+        app.pad = true -- the help follows what the player holds
+        return true
+    end
+    if vise.input.just_pressed(key) then
+        app.pad = false
+        return true
+    end
+    return false
 end
 
 local function run_app(dt)
@@ -720,6 +728,7 @@ local function run_app(dt)
     local launched = app.tile ~= nil and phone.app_poll(app.tile) == app.tile
     if not app.open then
         if launched then
+            app.pad = vise.input.pad_is_down("A")
             set_app(true)
         elseif app.leaving then -- the key that closed the app must not close the phone too
             app.leaving = vise.input.is_down("BACKSPACE") or vise.input.pad_is_down("B")
@@ -917,7 +926,7 @@ local function paint_app(x, y, w, h)
     else
         draw_talk(agent, left, y + 18 * u, inside, bottom, u)
     end
-    put("Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
+    put(app.pad and "B: back" or "Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
 end
 
 local function draw_app(dt)
