@@ -38,6 +38,10 @@ MAX_WRITERS = 10  # agents remembered because they wrote
 OPEN_REPLY = "Something else..."
 OPEN_REPLY_MAX = 200  # bytes
 WRITE = "to:"      # starts the key of a text the player writes first
+URGENT_RE = re.compile(r"\s*\W?urgent\W?\s*[:!]", re.IGNORECASE)  # starts a text that cannot wait
+BUSY = ("The player is busy in the game. Your message is on the phone, and they will be told as soon as "
+        "they are free. Go on with what does not need their answer. If something cannot wait, start "
+        "your message with URGENT: and they will see it at once. This note needs no answer.")
 CHOICE_RE = re.compile(r"^\s*(\d{1,2})\s*[).:]\s+(\S.*?)\s*$")
 AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "vibe": "Vibe"}
 
@@ -145,7 +149,7 @@ def for_game(msg, name="", icon=""):
     contact = {"id": contact_id(msg["from"]),
                "name": name or msg["from"], "subtitle": "Angelia", "icon": icon}
     return {"id": msg["id"], "contact": contact, "texts": split_texts(text) or ["…"],
-            "choices": labels, "open_reply": OPEN_REPLY}, choices
+            "choices": labels, "open_reply": OPEN_REPLY, "urgent": bool(URGENT_RE.match(msg["body"]))}, choices
 
 
 def to_lua(value):
@@ -373,6 +377,7 @@ class Relay:
         self.agents = []  # what the app lists
         self.listed = None  # when the last list was asked for
         self.background, self.status = in_background, claude_status
+        self.told = set()  # the agents that know the player is busy
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
         # "cleared": how many times the player started over, so that the game does too.
@@ -491,6 +496,8 @@ class Relay:
         return None
 
     def receive(self):
+        if self.game.read().get("player") != "busy":
+            self.told.clear()
         while True:
             try:
                 msg = self.diaulos.incoming.get_nowait()
@@ -506,6 +513,14 @@ class Relay:
             if msg["from"] not in self.sessions:
                 self.listed = None  # look at once: the app must show who writes
             self.save()
+            self.tell_busy(msg)
+
+    def tell_busy(self, msg):
+        """Tell an agent, once, that the player will look later. Never what they are doing."""
+        busy = self.game.read().get("player") == "busy"
+        if busy and msg["from"] not in self.told and not URGENT_RE.match(msg["body"]):
+            self.told.add(msg["from"])
+            self.diaulos.send(msg["from"], BUSY)
 
     def collect(self):
         """Take out what the game is done with: a text shown, a question answered."""

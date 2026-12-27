@@ -24,6 +24,7 @@ local OPEN_REPLY = 0 -- reply number of "Something else..."
 local OPEN_REPLY_MAX = 200 -- bytes; the phone takes 240
 local LEAVING_SECONDS = 0.4 -- how long the key that closed the app is still kept from the phone
 local FIELD_BYTES = 45 -- what fits in the keyboard's field
+local CALM_SECONDS = 8 -- without a mission, a scene or the police, before the player is free again
 
 -- The game's own actions, by name hash: the ones VISE's menu switches off while it is open.
 local GAME_ACTIONS = {
@@ -147,6 +148,7 @@ local icons = {} -- picture file -> its key, or false when the game refuses it
 local icon_tries = {} -- picture file -> how many times it was asked for
 local agents = {} -- what the app lists: { contact = { id, name, subtitle, icon }, status }
 local cleared = 0 -- how many times the relay asked to start over
+local player = { busy = false, scene = false, calm = 0 } -- busy: the banners wait
 local app = { open = false, selected = 1, wait = 0, leaving = 0 } -- the app: tile, agent = the contact id shown, or nil
 
 -- An answer the relay has not read yet survives a restart of the game.
@@ -171,7 +173,7 @@ end
 
 local function publish()
     vise.storage.set("state", { inbox = inbox_seen, results = results, answers = answers, asking = asking, app = app.open,
-        cleared = cleared })
+        cleared = cleared, player = player.busy and "busy" or "free" })
 end
 
 ---------------------------------------------------------------- icon
@@ -203,6 +205,52 @@ local function icons_ready(inbox)
         end
     end
     return ready
+end
+
+---------------------------------------------------------------- the player
+
+local failed = {} -- native name -> true, to log it once
+
+-- Whether the call worked, and what it returned.
+local function native(name, signature, ...)
+    local ok, value = pcall(vise.native.call, name, signature, ...)
+    if not ok and not failed[name] then
+        failed[name] = true
+        vise.log("angelia: " .. name .. ": " .. tostring(value))
+    end
+    return ok, value
+end
+
+-- What keeps the player busy, for the log: the relay only gets "busy" or "free".
+local function occupation()
+    local ok, on = native("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
+    if ok and on == true then
+        return "scene"
+    end
+    ok, on = native("VISE::_IS_MISSION_ACTIVE", "->b")
+    if ok and on == true then
+        return "mission"
+    end
+    local known, ped = native("PLAYER::PLAYER_PED_ID", "->h")
+    if known and type(ped) == "string" and vise.native.handle_valid(ped) then
+        local read, stars = native("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+        if read and type(stars) == "number" and stars > 0 then
+            return "police"
+        end
+    end
+    return nil
+end
+
+local function watch_player(seconds)
+    local why = occupation()
+    player.scene = why == "scene"
+    player.calm = why == nil and player.calm + seconds or 0
+    local busy = why ~= nil or (player.busy and player.calm < CALM_SECONDS)
+    if busy ~= player.busy then
+        player.busy = busy
+        vise.log("angelia: player " .. (busy and "busy, " .. why or "free"))
+        publish()
+    end
 end
 
 ---------------------------------------------------------------- open reply
@@ -240,18 +288,6 @@ local function ending(text, size)
         from = from + 1
     end
     return string.sub(text, from)
-end
-
-local failed = {} -- native name -> true, to log it once
-
--- Whether the call worked, and what it returned.
-local function native(name, signature, ...)
-    local ok, value = pcall(vise.native.call, name, signature, ...)
-    if not ok and not failed[name] then
-        failed[name] = true
-        vise.log("angelia: " .. name .. ": " .. tostring(value))
-    end
-    return ok, value
 end
 
 -- Lasts one frame: if this script stops, the game has its controls back at once.
@@ -464,12 +500,26 @@ local function contact_for(spec)
 end
 
 -- One banner at a time: when several leave the screen together, the game may keep some for good.
+-- While the player is busy, the text is on the phone but only an urgent one says so.
 local banners = {}
 local banner_wait = 0
+local function banner_due()
+    for i, banner in ipairs(banners) do
+        if not player.busy or (banner.message.urgent and not player.scene) then
+            return i
+        end
+    end
+    return nil
+end
+
 local function next_banner(dt)
     banner_wait = math.max(banner_wait - dt, 0)
-    while banner_wait == 0 and #banners > 0 do
-        local banner = table.remove(banners, 1)
+    while banner_wait == 0 do
+        local due = banner_due()
+        if due == nil then
+            return
+        end
+        local banner = table.remove(banners, due)
         local message, contact = banner.message, banner.contact
         if #message.choices == 0 or contact.question == message and contact.handle:unread_count() > 0 then
             contact.handle:notify(message.texts[1], { style = "sms" })
@@ -478,7 +528,7 @@ local function next_banner(dt)
     end
 end
 
--- message = { id, contact = { id, name, subtitle, icon }, texts, choices, open_reply }
+-- message = { id, contact = { id, name, subtitle, icon }, texts, choices, open_reply, urgent }
 -- Returns "ok", "refused" (the phone does not take it), or nil when a question is already
 -- waiting in this conversation: the message then stays in the inbox.
 local function show(message)
@@ -890,6 +940,7 @@ end
 -- The kit draws with the game's own sprites, one for each letter, and the game shows 400 a
 -- frame for all mods. The kit stops at 360: what matters is drawn first.
 local LAST_SPRITES = 15 -- kept for the line at the bottom
+local PETS_LISTED = 5 -- with more agents, the list keeps their pictures: a pet takes ten sprites
 local WHITE, GREY = { 255, 255, 255 }, { 178, 168, 194 }
 local BACK, ROW, PICKED, ACCENT = { 23, 19, 31 }, { 36, 30, 48 }, { 74, 46, 54 }, { 217, 119, 87 }
 local THEIRS, MINE = { 51, 43, 69 }, { 184, 92, 61 }
@@ -925,10 +976,92 @@ local function lines_of(text, size, width)
     return wrapped[key]
 end
 
-local function draw_agent(agent, x, y, u)
+-- The pet of an agent, drawn from the blocks of Paros (https://github.com/Dr1mS/Paros). Each block
+-- is one sprite. { x, y, w, h } in blocks, from the middle of the feet, y negative upward.
+local PETS = { claude = { 217, 119, 87 } } -- kind of agent -> its color
+local PET_EYE, PET_SIGN = { 31, 30, 29 }, { 255, 93, 115 }
+local PET_SPARKS = { { -9, -14 }, { 8, -15 }, { -5, -17 }, { 5, -18 } }
+local CHEER_SECONDS = 3
+local pets = { clock = 0, was = {}, cheer = {} } -- by contact id: the last status, and until when it cheers
+
+local function kind_of(agent)
+    return string.match(agent.contact.icon, "^angelia_(%a+)_")
+end
+
+-- `b` is the size of a block. The feet stand at x, y.
+local function draw_pet(agent, x, y, b)
+    local id, status, t = agent.contact.id, status_of(agent), pets.clock
+    local color = PETS[kind_of(agent)]
+    if pets.was[id] == STATUS.busy and status == STATUS.idle then
+        pets.cheer[id] = t + CHEER_SECONDS -- it has just finished
+    end
+    pets.was[id] = status
+    local cheers = status == STATUS.idle and t < (pets.cheer[id] or 0)
+    local asks, works, sleeps = status == STATUS.question, status == STATUS.busy, status == STATUS.asleep
+    local seated = not (asks or works or cheers)
+    -- hop lifts the whole pet, rise only its body: the legs stretch.
+    local hop, rise, arms = 0, (math.sin(t * 2) + 1) * 0.11, { 0, 0 }
+    local look_x, look_y = 0, 0
+    if asks then
+        hop = math.abs(math.sin(t * 8)) * 0.7
+        for i = 1, 2 do -- the arms wave in turn
+            arms[i] = math.sin(t * 10 + i * math.pi) > 0 and 2 or 0
+        end
+    elseif cheers then
+        hop, arms = math.abs(math.sin(t * 10)) * 2, { 2, 2 }
+    elseif works then
+        look_y = -0.6
+    else
+        rise = (math.sin(t * 1.2) + 1) * 0.11 - 2 -- on the ground, the legs folded under it
+        look_x = sleeps and 0 or (math.sin(t * 0.9) > 0 and 1 or -1)
+    end
+    local lift = hop + rise
+    local function block(bx, by, w, h, c)
+        UI.draw.rect(x + bx * b, y + by * b, w * b, h * b, c)
+    end
+    if not seated then
+        for _, leg in ipairs({ -5, -3, 2, 4 }) do
+            block(leg, -2 - lift, 1, 2 + rise, color)
+        end
+    end
+    block(-6, -10 - lift, 12, 8, color)
+    block(-8, -6 - lift - arms[1], 2, 2, color)
+    block(6, -6 - lift - arms[2], 2, 2, color)
+    local closed = sleeps or t % 3.7 < 0.12
+    for _, eye in ipairs({ -4, 3 }) do
+        if closed then
+            block(eye + look_x - 0.25, -7 - lift, 1.5, 0.4, PET_EYE)
+        else
+            block(eye + look_x, -8 - lift + look_y, 1, 2, PET_EYE)
+        end
+    end
+    if asks and t % 0.6 < 0.4 then
+        block(-0.5, -15.5 - lift, 1, 2.5, PET_SIGN)
+        block(-0.5, -12.5 - lift, 1, 1, PET_SIGN)
+    elseif works then
+        for i = 0, math.floor(t * 2.5) % 4 - 1 do
+            block(-2.4 + i * 2, -12.5 - lift, 0.8, 0.8, color)
+        end
+    elseif sleeps then
+        for i = 0, 2 do
+            local phase = (t * 0.4 + i / 3) % 1
+            put("z", x + (5 + phase * 2.5) * b, y - (9 + phase * 6) * b, (1.6 + phase * 1.4) * b, color)
+        end
+    elseif cheers then
+        for i, spark in ipairs(PET_SPARKS) do
+            if (t * 3 + i / 4) % 1 < 0.6 then
+                block(spark[1], spark[2], 0.9, 0.9, { 242, 194, 48 })
+            end
+        end
+    end
+end
+
+local function draw_agent(agent, x, y, u, small_pet)
     local status, left = status_of(agent), x + 52 * u
     local file = agent.contact.icon
-    if icons[file] then
+    if small_pet and PETS[kind_of(agent)] then
+        draw_pet(agent, x + 20 * u, y + 38 * u, 2.4 * u)
+    elseif icons[file] then
         local name = string.gsub(file, "%.png$", "")
         UI.draw.image({ key = icons[file], name = name }, x, y, 40 * u, 40 * u)
     end
@@ -958,21 +1091,31 @@ local function draw_list(x, top, w, bottom, u)
     end
     local room = math.max(math.floor((bottom - y) / step), 1)
     local first = first_row(room)
+    local pets_fit = #agents <= PETS_LISTED
     for i = first, math.min(first + room - 1, #agents) do
         draw_row(x, y, w, 58 * u, u, i == app.selected)
-        draw_agent(agents[i], x + 9 * u, y + 9 * u, u)
+        draw_agent(agents[i], x + 9 * u, y + 9 * u, u, pets_fit)
         y = y + step
     end
 end
 
 local function draw_talk(agent, x, top, w, bottom, u)
-    draw_agent(agent, x, top, u)
     -- What can be picked, from the bottom.
     local rows, step = app_rows(), 38 * u
     local room = math.min(#rows, 5)
+    -- The pet itself, in place of the small one. A long list of choices needs its room, or the
+    -- question would not fit.
+    local stage = room < 5 and PETS[kind_of(agent)] ~= nil
+    draw_agent(agent, x, top, u, not stage)
     local first = first_row(room)
     local y = bottom - room * step
     local talk_top, talk_bottom = top + 52 * u, y - 8 * u
+    if stage then
+        local floor = top + 158 * u
+        UI.draw.rect(x, floor, w, 2 * u, ROW)
+        draw_pet(agent, x + w / 2, floor, 5 * u)
+        talk_top = floor + 10 * u
+    end
     for i = first, first + room - 1 do
         draw_row(x, y, w, 32 * u, u, i == app.selected)
         put(rows[i][1], x + 12 * u, y + 7 * u, 14 * u, WHITE, { max_width = w - 24 * u })
@@ -1022,6 +1165,7 @@ local function draw_app(dt)
     if not app.open or typing ~= nil then
         return
     end
+    pets.clock = pets.clock + dt
     if draw_on_glass(paint_app) then
         app.off_glass = 0
         return
@@ -1043,6 +1187,7 @@ vise.on_tick(function(dt)
     run_app(dt)
     since_poll = since_poll + dt
     if since_poll >= POLL_SECONDS then
+        watch_player(since_poll)
         since_poll = 0
         read_inbox()
         keep_tile()

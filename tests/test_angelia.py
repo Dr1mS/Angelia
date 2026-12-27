@@ -38,6 +38,7 @@ drawn = {}
 -- The phone's screen. As in the game, the number read back is always the game's own picture, never
 -- the one shown, and every picture made gets the same number.
 glass = { shown = 3, own = 3, live = {}, target = 0, hand = "phone" }
+game = {} -- what the player is doing
 queue = {} -- the phone's own presses, waiting for its screens
 buffer = { create = function() return {} end, readu32 = function(b, at) return b[at] end }
 natives = {
@@ -50,6 +51,9 @@ natives = {
         return true
     end,
     ["PLAYER::PLAYER_PED_ID"] = function() return "ped" end,
+    ["VISE::_IS_MISSION_ACTIVE"] = function() return game.mission == true end,
+    ["ANIMSCENE::_IS_CUTSCENE_PLAYING"] = function() return game.scene == true end,
+    ["PLAYER::GET_PLAYER_WANTED_LEVEL"] = function() return game.stars or 0 end,
     ["MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED"] = function() return 99 end,
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND"] = function() return glass.hand end,
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND"] = function() return nil end,
@@ -96,7 +100,7 @@ vise = { log = function() end,
         app_remove = function(id) home.removed = id return true end,
         overlay_set = function(token, active) home.overlay = active; return true end,
     } },
-    native = { handle_valid = function(handle) return handle == "phone" and home.open end,
+    native = { handle_valid = function(handle) return handle == "ped" or handle == "phone" and home.open end,
         call = function(name, signature, group, action, related)
         if natives[name] then return natives[name](group, action, related) end
         assert(name == "PAD::DISABLE_CONTROL_ACTION" and signature == "i32,u32,b->" and related)
@@ -524,6 +528,52 @@ class RoundTrip(unittest.TestCase):
         self.rounds(30)
         self.assertEqual(self.lua.value("phone.banners")[2:], ["Bye 3", "Bye 4"])
 
+    def test_banners_wait_for_the_end_of_a_mission(self):
+        for busy in ("mission = true", "stars = 2", "scene = true"):
+            with self.subTest(busy):
+                self.setUp()
+                self.lua.run(f"game = {{ {busy} }}")
+                self.rounds()
+                self.d.incoming.put(msg("m1"))
+                self.d.incoming.put(msg("m2", "And then?\n1) Yes\n2) No"))
+                self.rounds(20)
+                self.assertEqual(len(self.texts()), 1)  # it is on the phone
+                self.assertEqual(self.lua.value("phone.banners"), [])
+                self.assertEqual(self.d.sent, [("claude:code-dd", relay.BUSY)])  # once
+                self.lua.run("game = {}")
+                self.rounds(10)
+                self.assertEqual(self.lua.value("phone.banners"), [])  # not between two scenes
+                self.rounds(10)
+                self.assertEqual(self.lua.value("phone.banners"), ["The menu is done. How do I go on?"])
+
+    def test_urgent_text_during_a_mission(self):
+        self.lua.run("game = { mission = true, scene = true }")
+        self.rounds()
+        self.d.incoming.put(msg("m1", "Hello", sender="codex:abc"))
+        self.d.incoming.put(msg("m2", "URGENT: the disk is full. Delete the cache?\n1) Yes\n2) No"))
+        self.rounds(20)
+        self.assertEqual(self.lua.value("phone.banners"), [])  # not over a scene
+        self.lua.run("game.scene = false")
+        self.rounds(20)
+        self.assertEqual(self.lua.value("phone.banners"), ["URGENT: the disk is full. Delete the cache?"])
+        self.assertEqual(self.d.sent, [("codex:abc", relay.BUSY)])
+
+    def test_the_relay_only_knows_busy_or_free(self):
+        self.lua.run("game = { stars = 5, mission = true }")
+        self.rounds()
+        self.assertEqual(self.lua.value("store.state.player"), "busy")
+        self.assertNotRegex(self.lua.run("return json(store)"), "mission|police|stars")
+        self.lua.run("game = {}")
+        self.rounds(20)
+        self.assertEqual(self.lua.value("store.state.player"), "free")
+
+    def test_player_free_when_vise_cannot_tell(self):
+        self.lua.run("""for _, name in ipairs({ "VISE::_IS_MISSION_ACTIVE", "ANIMSCENE::_IS_CUTSCENE_PLAYING",
+            "PLAYER::GET_PLAYER_WANTED_LEVEL" }) do natives[name] = function() error("unavailable") end end""")
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.banners"), 1)
+
     def test_no_banner_for_a_text_already_read(self):
         self.d.incoming.put(msg("m1"))
         self.d.incoming.put(msg("m2", sender="codex:abc"))
@@ -909,6 +959,52 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('press("ENTER")')
         self.assertIn("Which one?", self.lua.value("screen_texts()"))
         self.assertLessEqual(self.lua.value("sprites"), 360)
+
+    def test_pet_shows_the_work_of_its_agent(self):
+        self.icons["claude"] = "angelia_claude_1.png"
+        self.d.live = {"claude:code-dd": ("Mnemos", "wakes on message")}
+        state = ["busy"]
+        self.r.status = lambda: {"code_dd": state[0]}
+
+        def seen():
+            """How high the arms of the pet go, and the colors drawn, over two seconds."""
+            top, colors = 0, set()
+            for _ in range(20):
+                self.lua.run("screen_texts()")
+                rects = [d for d in self.lua.value("drawing") if d[0] == "rect" and len(d) == 6]
+                colors |= {tuple(d[5]) for d in rects}
+                pet = [d for d in rects if d[5] == [217, 119, 87]]
+                body = max(pet, key=lambda d: d[3] * d[4])
+                arms = [d for d in pet if abs(d[3] - d[4]) < 0.01 and d[3] > body[3] / 10]
+                top = max(top, max((body[2] + body[4] / 2 - a[2]) / body[4] for a in arms))
+            return top, colors
+
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        self.assertLess(seen()[0], 0.2)
+        state[0], self.r.listed = "idle", None
+        self.rounds()
+        arms, colors = seen()  # it has just finished
+        self.assertGreater(arms, 0.2)
+        self.assertIn((242, 194, 48), colors)
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        arms, colors = seen()
+        self.assertGreater(arms, 0.2)
+        self.assertIn((255, 93, 115), colors)  # the "!"
+        self.assertLessEqual(self.lua.value("sprites"), 360)
+
+    def test_other_agents_and_long_lists_keep_their_pictures(self):
+        self.icons["claude"] = "angelia_claude_1.png"
+        self.d.live["codex:abc"] = ("Mnemos", "wakes on message")
+        self.open_app()
+        self.lua.run("screen_texts()")
+        self.assertEqual([d[0] for d in self.lua.value("drawing")].count("image"), 1)
+        self.d.live.update({f"claude:s{i}": ("Paros", "wakes on message") for i in range(3)})
+        self.r.listed = None
+        self.rounds()
+        self.lua.run("screen_texts()")
+        self.assertEqual([d[0] for d in self.lua.value("drawing")].count("image"), 6)
 
     def test_app_writes_first(self):
         self.with_window()
