@@ -22,6 +22,7 @@ local BANNER_SECONDS = 6 -- between two banners; the phone shows one for 4 secon
 local ICON_TRIES = 20 -- the picture store is not ready on the first ticks
 local OPEN_REPLY = 0 -- reply number of "Something else..."
 local OPEN_REPLY_MAX = 200 -- bytes; the phone takes 240
+local LEAVING_SECONDS = 0.4 -- how long the key that closed the app is still kept from the phone
 local FIELD_BYTES = 45 -- what fits in the keyboard's field
 
 -- The game's own actions, by name hash: the ones VISE's menu switches off while it is open.
@@ -145,7 +146,7 @@ local ui_seconds = 0 -- how long the kit still runs after its keyboard closed
 local icons = {} -- picture file -> its key, or false when the game refuses it
 local icon_tries = {} -- picture file -> how many times it was asked for
 local agents = {} -- what the app lists: { contact = { id, name, subtitle, icon }, status }
-local app = { open = false, selected = 1 } -- the app: tile, agent = the contact id shown, or nil
+local app = { open = false, selected = 1, wait = 0, leaving = 0 } -- the app: tile, agent = the contact id shown, or nil
 
 -- An answer the relay has not read yet survives a restart of the game.
 local saved = vise.storage.get("state")
@@ -235,12 +236,48 @@ local function ending(text, size)
     return string.sub(text, from)
 end
 
+local failed = {} -- native name -> true, to log it once
+
+-- Whether the call worked, and what it returned.
+local function native(name, signature, ...)
+    local ok, value = pcall(vise.native.call, name, signature, ...)
+    if not ok and not failed[name] then
+        failed[name] = true
+        vise.log("angelia: " .. name .. ": " .. tostring(value))
+    end
+    return ok, value
+end
+
 -- Lasts one frame: if this script stops, the game has its controls back at once.
 local function block_game()
     for _, action in ipairs(GAME_ACTIONS) do
         pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, action, true)
         pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 2, action, true)
     end
+end
+
+-- The phone's screens get their presses from a queue that blocking the controls does not stop:
+-- without this, the home behind the app takes the same "back" and closes. Takes them off the
+-- queue, and returns the last one: "accept", "back" or nil. (Learned from VIPhoneApp.)
+local PHONE_EVENTS = 0xC44A10D7
+local PRESSES = { [0xE15DE0A1] = "accept", [0xDE4D21CB] = "back", [0x728E4B44] = "back" }
+local function take_presses()
+    local press = nil
+    for _ = 1, 8 do
+        local ok, waiting = native("UIEVENTS::EVENTS_UI_IS_PENDING", "u32->b", PHONE_EVENTS)
+        if not ok or not waiting then
+            break
+        end
+        local event = buffer.create(128)
+        local read, got = native("UIEVENTS::EVENTS_UI_PEEK_MESSAGE", "u32,buf->b", PHONE_EVENTS, event)
+        local this = read and got and PRESSES[buffer.readu32(event, 8)]
+        if not this or not native("UIEVENTS::EVENTS_UI_POP_MESSAGE", "u32->", PHONE_EVENTS) then
+            break -- a move of the focus, say: the phone needs it
+        end
+        press = this
+        vise.log("angelia: kept a press from the phone, " .. press)
+    end
+    return press
 end
 
 -- The key that closed the keyboard must not reach the game either.
@@ -259,6 +296,9 @@ local function run_keyboard(dt)
     end
     if typing ~= nil or ui_seconds > 1.2 or (ui_seconds > 0 and closing_key_held()) then
         block_game()
+        if not app.open then
+            take_presses() -- the conversation behind the keyboard
+        end
     end
 end
 
@@ -412,7 +452,7 @@ local function next_banner(dt)
     while banner_wait == 0 and #banners > 0 do
         local banner = table.remove(banners, 1)
         local message, contact = banner.message, banner.contact
-        if #message.choices == 0 or contact.question == message then -- not answered yet
+        if #message.choices == 0 or contact.question == message and contact.handle:unread_count() > 0 then
             contact.handle:notify(message.texts[1], { style = "sms" })
             banner_wait = BANNER_SECONDS
         end
@@ -593,17 +633,6 @@ local GLASS_W, GLASS_H, GLASS_FORMAT = 690, 1206, 28
 local GLASS_TICKS = 15 -- how long the way back is watched, before our picture is freed
 local glass -- while the phone shows the app: { id, phone, before = the picture it showed }
 local old_glass -- the last one, on its way out: the same, with ticks left
-local failed = {} -- native name -> true, to log it once
-
--- Whether the call worked, and what it returned.
-local function native(name, signature, ...)
-    local ok, value = pcall(vise.native.call, name, signature, ...)
-    if not ok and not failed[name] then
-        failed[name] = true
-        vise.log("angelia: " .. name .. ": " .. tostring(value))
-    end
-    return ok, value
-end
 
 local function phone_in_hand()
     local ok, ped = native("PLAYER::PLAYER_PED_ID", "->h")
@@ -729,7 +758,7 @@ end
 
 local function set_app(open)
     app.open, app.agent, app.selected, app.wait = open, nil, 1, 0.25
-    app.off_glass, app.leaving = 0, not open
+    app.off_glass, app.leaving = 0, open and 0 or LEAVING_SECONDS
     if not open then
         leave_glass()
     end
@@ -758,9 +787,12 @@ local function run_app(dt)
         if launched then
             app.pad = vise.input.pad_is_down("A")
             set_app(true)
-        elseif app.leaving then -- the key that closed the app must not close the phone too
-            app.leaving = vise.input.is_down("BACKSPACE") or vise.input.pad_is_down("B")
+        elseif app.leaving > 0 then -- the key that closed the app must not close the phone too
+            if not (vise.input.is_down("BACKSPACE") or vise.input.pad_is_down("B")) then
+                app.leaving = app.leaving - dt
+            end
             block_game()
+            take_presses()
         end
         return
     end
@@ -768,13 +800,14 @@ local function run_app(dt)
         set_app(false)
         return
     end
+    local press = take_presses()
     if typing ~= nil or ui_seconds > 0 or next(asking) ~= nil then
         app.wait = 0.25 -- the keys belong to the text being written
         return
     end
     block_game()
+    app.wait = app.wait - dt
     if app.wait > 0 then -- the key that opened this screen is still down
-        app.wait = app.wait - dt
         return
     end
     if app.agent ~= nil and agent_of(app.agent) == nil then
@@ -786,9 +819,13 @@ local function run_app(dt)
         app.selected = app.selected > 1 and app.selected - 1 or math.max(#rows, 1)
     elseif pressed("DOWN", "DPAD_DOWN") then
         app.selected = app.selected < #rows and app.selected + 1 or 1
-    elseif pressed("ENTER", "A") and rows[app.selected] ~= nil then
-        rows[app.selected][2]()
-    elseif pressed("BACKSPACE", "B") then
+    elseif pressed("ENTER", "A") or press == "accept" then
+        app.wait = 0.2 -- the same press may also come from the phone
+        if rows[app.selected] ~= nil then
+            rows[app.selected][2]()
+        end
+    elseif pressed("BACKSPACE", "B") or press == "back" then
+        app.wait = 0.2
         if app.agent ~= nil then
             app.agent, app.selected = nil, 1
         else

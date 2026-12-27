@@ -36,7 +36,12 @@ pictures = {}
 hud = nil
 drawn = {}
 glass = { shown = 3, live = {}, target = 0, hand = "phone" } -- the phone's screen: the picture 3 is the game's
+queue = {} -- the phone's own presses, waiting for its screens
+buffer = { create = function() return {} end, readu32 = function(b, at) return b[at] end }
 natives = {
+    ["UIEVENTS::EVENTS_UI_IS_PENDING"] = function() return #queue > 0 end,
+    ["UIEVENTS::EVENTS_UI_PEEK_MESSAGE"] = function(channel, event) event[8] = queue[1] return true end,
+    ["UIEVENTS::EVENTS_UI_POP_MESSAGE"] = function() table.remove(queue, 1) end,
     ["PLAYER::PLAYER_PED_ID"] = function() return "ped" end,
     ["MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED"] = function() return 99 end,
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND"] = function() return glass.hand end,
@@ -160,6 +165,7 @@ function require(name)
             return true
         end
         function c:get_thread() return self.thread end
+        function c:unread_count() return self.read and 0 or 1 end
         function c:notify(text, opts)
             assert(opts.style == "sms")
             self.banners = self.banners + 1
@@ -473,6 +479,14 @@ class RoundTrip(unittest.TestCase):
         self.rounds(30)
         self.assertEqual(self.lua.value("phone.banners")[2:], ["Bye 3", "Bye 4"])
 
+    def test_no_banner_for_a_text_already_read(self):
+        self.d.incoming.put(msg("m1"))
+        self.d.incoming.put(msg("m2", sender="codex:abc"))
+        self.rounds()
+        self.lua.run("phone.contacts[2].read = true")
+        self.rounds(20)
+        self.assertEqual(self.lua.value("#phone.banners"), 1)
+
     def test_no_second_banner_after_a_reload(self):
         self.d.incoming.put(msg("m1"))
         self.rounds()
@@ -716,6 +730,27 @@ class RoundTrip(unittest.TestCase):
         self.rounds(6)
         self.assertIn("Codex", self.lua.value("screen_texts()"))
 
+    def test_app_keeps_its_presses_from_the_phone(self):
+        back, accept, focus = 0xDE4D21CB, 0xE15DE0A1, 0x1234
+        def press(*events):
+            self.lua.run("queue = { %s }" % ", ".join(map(str, events)))
+            self.vise.tick()
+            return self.lua.value("queue")
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertEqual(press(back), [back])  # not ours: the app is closed
+        self.lua.run("queue = {}")
+        self.open_app()
+        self.assertEqual(press(accept), [])
+        self.assertIn("2) The docs", self.lua.value("screen_texts()"))
+        self.assertEqual(press(back), [])
+        self.assertIn("2 agents", self.lua.value("screen_texts()"))
+        self.assertEqual(press(focus), [focus])
+        self.assertEqual(press(back), [])
+        self.assertFalse(self.lua.value("home.overlay"))
+        self.assertEqual(press(back), [])  # the same press, seen a little later by the phone
+        self.assertEqual(press(back), [back])
+
     def test_app_is_on_the_phone(self):
         self.open_app()
         self.assertIn("Angelia", self.lua.value("screen_texts()"))
@@ -739,7 +774,7 @@ class RoundTrip(unittest.TestCase):
         self.open_app()
         self.lua.run('down.BACKSPACE = true press("BACKSPACE") blocked = 0 tick(0.01)')
         self.assertGreater(self.lua.value("blocked"), 0)
-        self.lua.run('down = {} tick(0.01) blocked = 0 tick(0.01)')
+        self.lua.run('down = {} tick(0.5) blocked = 0 tick(0.01)')
         self.assertEqual(self.lua.value("blocked"), 0)
 
     def test_app_help_follows_the_controller(self):
