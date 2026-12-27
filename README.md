@@ -163,6 +163,8 @@ messages and your save are not touched.
   for all mods. In a long conversation, only the last texts are shown.
 - The reply window needs the game in borderless or windowed mode.
 - Whether a session is working or ready is only known for Claude Code sessions on this PC.
+- VISE and Angelia do not show in Tequila Launcher's Mods tab, which only lists the `.dll`
+  and `.asi` files of its `mods` folder. They work all the same.
 
 ## Why files and not a port
 
