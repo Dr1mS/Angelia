@@ -171,9 +171,40 @@ if type(saved) == "table" and type(saved.results) == "table" then
     end
 end
 
+-- What the player chose in the app. The first value is the one of a new installation.
+local CHOICES = {
+    { key = "pets", label = "Pets on the screen", { "off", "Off" }, { "work", "At work" }, { "all", "Always" } },
+    { key = "place", label = "Their place", { "right", "Right" }, { "bottom right", "Bottom right" },
+        { "bottom left", "Bottom left" }, { "left", "Left" }, { "top left", "Top left" }, { "top right", "Top right" } },
+    { key = "size", label = "Their size", { 1, "Medium" }, { 1.4, "Large" }, { 0.7, "Small" } },
+    { key = "doing", label = "Show what agents do", { true, "On" }, { false, "Off" } },
+    { key = "quiet", label = "Quiet in missions", { true, "On" }, { false, "Off" } },
+}
+local settings = {}
+local function chosen_value(choice) -- its place in the list
+    for i, value in ipairs(choice) do
+        if value[1] == settings[choice.key] then
+            return i
+        end
+    end
+    return 1
+end
+local kept_settings = vise.storage.get("settings")
+kept_settings = type(kept_settings) == "table" and kept_settings or {}
+for _, choice in ipairs(CHOICES) do
+    settings[choice.key] = kept_settings[choice.key]
+    settings[choice.key] = choice[chosen_value(choice)][1]
+end
+
 local function publish()
     vise.storage.set("state", { inbox = inbox_seen, results = results, answers = answers, asking = asking, app = app.open,
-        cleared = cleared, player = player.busy and "busy" or "free" })
+        cleared = cleared, player = player.busy and "busy" or "free", pets = settings.pets ~= "off" })
+end
+
+local function change_setting(choice)
+    settings[choice.key] = choice[chosen_value(choice) % #choice + 1][1]
+    vise.storage.set("settings", settings)
+    publish()
 end
 
 ---------------------------------------------------------------- icon
@@ -244,6 +275,9 @@ end
 local function watch_player(seconds)
     local why = occupation()
     player.scene = why == "scene"
+    if not settings.quiet and not player.scene then
+        why = nil
+    end
     player.calm = why == nil and player.calm + seconds or 0
     local busy = why ~= nil or (player.busy and player.calm < CALM_SECONDS)
     if busy ~= player.busy then
@@ -665,7 +699,7 @@ local function start_over()
         contact.handle:remove()
     end
     contacts, results, answers, asking, banners = {}, {}, {}, {}, {}
-    app.agent, app.selected = nil, 1
+    app.agent, app.settings, app.selected = nil, false, 1
 end
 
 local function read_inbox()
@@ -723,6 +757,14 @@ end
 -- What the player can pick on the screen shown: { label, run }.
 local function app_rows()
     local rows = {}
+    if app.settings then
+        for _, choice in ipairs(CHOICES) do
+            table.insert(rows, { choice.label, function()
+                change_setting(choice)
+            end, choice[chosen_value(choice)][2] })
+        end
+        return rows
+    end
     local agent = app.agent and agent_of(app.agent)
     if agent == nil then
         for _, listed in ipairs(agents) do
@@ -730,6 +772,9 @@ local function app_rows()
                 app.agent, app.selected = listed.contact.id, 1
             end })
         end
+        table.insert(rows, { "Settings", function()
+            app.settings, app.selected = true, 1
+        end })
         return rows
     end
     local contact = contacts[agent.contact.id]
@@ -870,7 +915,7 @@ local function draw_on_glass(paint)
 end
 
 local function set_app(open)
-    app.open, app.agent, app.selected, app.wait = open, nil, 1, 0.25
+    app.open, app.agent, app.settings, app.selected, app.wait = open, nil, false, 1, 0.25
     app.off_glass, app.leaving = 0, open and 0 or LEAVING_SECONDS
     if not open then
         leave_glass()
@@ -941,6 +986,8 @@ local function run_app(dt)
         app.wait = 0.2
         if app.agent ~= nil then
             app.agent, app.selected = nil, 1
+        elseif app.settings then
+            app.settings, app.selected = false, #agents + 1
         else
             set_app(false)
         end
@@ -1075,16 +1122,50 @@ local function kind_of(agent)
     return string.match(agent.contact.icon, "^angelia_(%a+)_")
 end
 
--- `b` is the size of a block. The feet stand at x, y.
-local function draw_pet(agent, x, y, b)
-    local id, status, t = agent.contact.id, status_of(agent), pets.clock
+local function follow_pets(dt)
+    pets.clock = pets.clock + dt
+    for _, agent in ipairs(agents) do
+        local id, status = agent.contact.id, status_of(agent)
+        if pets.was[id] == STATUS.busy and status == STATUS.idle then
+            pets.cheer[id] = pets.clock + CHEER_SECONDS -- it has just finished
+        end
+        pets.was[id] = status
+    end
+end
+
+local function cheering(agent)
+    return status_of(agent) == STATUS.idle and pets.clock < (pets.cheer[agent.contact.id] or 0)
+end
+
+-- What an agent at work is doing, such as "Edit · relay.py", or nil.
+local function doing_of(agent)
+    local doing = settings.doing and status_of(agent) == STATUS.busy and agent.doing or ""
+    return doing ~= "" and doing or nil
+end
+
+-- A tag as in Paros: a dark box, with the color of the agent on its left.
+-- Its middle is at x, its bottom at y. Returns its height.
+local function draw_tag(lines, x, y, size, color, bright)
+    local wide, h = 0, #lines * size * 1.3 + size * 0.5
+    for _, line in ipairs(lines) do
+        wide = math.max(wide, UI.draw.measure(line, size))
+    end
+    wide = wide + size * 1.1
+    UI.draw.rect(x - wide / 2, y - h, wide, h, bright and { 255, 255, 255 } or { 23, 19, 31, 0.85 })
+    UI.draw.rect(x - wide / 2, y - h, size * 0.25, h, color)
+    for i, line in ipairs(lines) do
+        put(line, x - wide / 2 + size * 0.7, y - h + size * 0.2 + (i - 1) * size * 1.3, size, bright and PET_DARK or WHITE)
+    end
+    return h
+end
+
+-- `b` is the size of a block. The feet stand at x, y. With `words` = { size, width }, the pet
+-- also says what the agent is doing, above its head.
+local function draw_pet(agent, x, y, b, words)
+    local status, t = status_of(agent), pets.clock
     local pet = PETS[kind_of(agent)]
     local color = pet.color
-    if pets.was[id] == STATUS.busy and status == STATUS.idle then
-        pets.cheer[id] = t + CHEER_SECONDS -- it has just finished
-    end
-    pets.was[id] = status
-    local cheers = status == STATUS.idle and t < (pets.cheer[id] or 0)
+    local cheers = cheering(agent)
     local asks, works, sleeps = status == STATUS.question, status == STATUS.busy, status == STATUS.asleep
     local seated = not (asks or works or cheers)
     -- hop lifts the whole pet, rise only its body: the legs stretch.
@@ -1162,6 +1243,15 @@ local function draw_pet(agent, x, y, b)
             end
         end
     end
+    if words ~= nil then
+        local doing = doing_of(agent)
+        if cheers then
+            draw_tag({ "Task done!" }, x, y + (pet.top - 5) * b, words.size, color, true)
+        elseif doing ~= nil then
+            local lines = lines_of(doing, words.size, words.width)
+            draw_tag({ lines[1], lines[2] }, x, y + (pet.top - 3.5) * b, words.size, color)
+        end
+    end
 end
 
 local function draw_agent(agent, x, y, u, small_pet)
@@ -1175,7 +1265,12 @@ local function draw_agent(agent, x, y, u, small_pet)
     end
     put(agent.contact.name, left, y + 1 * u, 16 * u, WHITE, { face = "bold", max_width = 230 * u })
     UI.draw.shape("circle", left, y + 25 * u, 9 * u, 9 * u, status[2])
-    put(status[1], left + 14 * u, y + 21 * u, 13 * u, GREY)
+    local doing = small_pet and doing_of(agent)
+    if doing then
+        local lines = lines_of(doing, 13 * u, 215 * u)
+        doing = lines[1] .. (#lines > 1 and "..." or "")
+    end
+    put(doing or status[1], left + 14 * u, y + 21 * u, 13 * u, GREY)
 end
 
 local function draw_row(x, y, w, h, u, selected)
@@ -1195,7 +1290,8 @@ local function pets_fit_in(first, last)
     local sprites = UI.draw.count() + 7 -- the frame of the selected row
     for i = first, last do
         local pet = PETS[kind_of(agents[i])]
-        local letters = string.gsub(agents[i].contact.name .. status_of(agents[i])[1], "%s", "")
+        local words = doing_of(agents[i]) or status_of(agents[i])[1]
+        local letters = string.gsub(agents[i].contact.name .. words, "%s", "")
         sprites = sprites + 8 + #letters + (pet and #pet.body + #pet.legs + 10 or 1)
     end
     return sprites <= UI.draw.GAME.max_per_frame - LAST_SPRITES
@@ -1208,14 +1304,27 @@ local function draw_list(x, top, w, bottom, u)
     if #agents == 0 then
         put("No agent is open.", x, y, 15 * u, GREY)
     end
-    local room = math.max(math.floor((bottom - y) / step), 1)
-    local first = first_row(room)
+    draw_row(x, bottom - 32 * u, w, 32 * u, u, app.selected > #agents)
+    put("Settings", x + 12 * u, bottom - 25 * u, 14 * u, WHITE)
+    local room = math.max(math.floor((bottom - 40 * u - y) / step), 1)
+    local first = math.min(first_row(room), math.max(#agents - room + 1, 1))
     local last = math.min(first + room - 1, #agents)
     local pets_fit = pets_fit_in(first, last)
     for i = first, last do
         draw_row(x, y, w, 58 * u, u, i == app.selected)
         draw_agent(agents[i], x + 9 * u, y + 9 * u, u, pets_fit)
         y = y + step
+    end
+end
+
+local function draw_settings(x, top, w, u)
+    put("Settings", x, top, 26 * u, WHITE, { face = "bold" })
+    local y = top + 50 * u
+    for i, row in ipairs(app_rows()) do
+        draw_row(x, y, w, 38 * u, u, i == app.selected)
+        put(row[1], x + 12 * u, y + 10 * u, 14 * u, WHITE)
+        put(row[3], x + w - 12 * u, y + 10 * u, 14 * u, ACCENT, { align = "right" })
+        y = y + 46 * u
     end
 end
 
@@ -1245,9 +1354,9 @@ local function draw_talk(agent, x, top, w, bottom, u)
     local y = bottom - room * step
     local talk_top, talk_bottom = top + 52 * u, y - 8 * u
     if stage then
-        local floor = top + 158 * u
+        local floor = top + 164 * u
         UI.draw.rect(x, floor, w, 2 * u, ROW)
-        draw_pet(agent, x + w / 2, floor, 5 * u)
+        draw_pet(agent, x + w / 2, floor, 4.5 * u, { size = 13 * u, width = w * 0.8 })
         talk_top = floor + 10 * u
     end
     for i = first, first + room - 1 do
@@ -1291,7 +1400,9 @@ local function paint_app(x, y, w, h)
     UI.draw.rect(x, y, w, h, BACK)
     local left, inside, bottom = x + 14 * u, w - 28 * u, y + h - 30 * u
     local agent = app.agent and agent_of(app.agent)
-    if agent == nil then
+    if app.settings then
+        draw_settings(left, y + 18 * u, inside, u)
+    elseif agent == nil then
         draw_list(left, y + 18 * u, inside, bottom, u)
     else
         draw_talk(agent, left, y + 18 * u, inside, bottom, u)
@@ -1299,11 +1410,48 @@ local function paint_app(x, y, w, h)
     put(app.pad and "B: back" or "Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
 end
 
+-- The pets outside of the phone, one above the other. The player is told of a question by the
+-- phone: during a mission, the pet does not wave either.
+local PETS_ON_SCREEN = 3
+local function draw_pets_on_screen()
+    if settings.pets == "off" or app.open or player.scene or vise.gameui.phone.is_open() then
+        return
+    end
+    local shown = {}
+    for _, agent in ipairs(agents) do
+        local status = status_of(agent)
+        local wanted = status == STATUS.busy or cheering(agent) or status == STATUS.question and not player.busy
+            or settings.pets == "all" and status == STATUS.idle
+        if wanted and #shown < PETS_ON_SCREEN and PETS[kind_of(agent)] ~= nil then
+            table.insert(shown, agent)
+        end
+    end
+    local s = settings.size
+    local w, h, step = UI.draw.width(), UI.draw.height(), 128 * s
+    local x = string.find(settings.place, "left") and 130 * s or w - 130 * s
+    local y = (h - #shown * step) / 2
+    if string.find(settings.place, "top") then
+        y = 40
+    elseif string.find(settings.place, "bottom") then
+        y = h - 40 - #shown * step
+    end
+    for _, agent in ipairs(shown) do
+        local pet, name = PETS[kind_of(agent)], agent.contact.name
+        if UI.draw.count() + #pet.body + #pet.legs + 14 + #name + #(doing_of(agent) or "") > UI.draw.GAME.max_per_frame then
+            return -- no room left in this frame
+        end
+        y = y + step
+        draw_pet(agent, x, y - 26 * s, 4 * s, { size = 13 * s, width = 220 * s })
+        draw_tag({ name }, x, y, 12 * s, pet.color)
+    end
+end
+
 local function draw_app(dt)
+    follow_pets(dt)
+    draw_pets_on_screen()
     if not app.open or typing ~= nil then
         return
     end
-    pets.clock = pets.clock + dt
     if draw_on_glass(paint_app) then
         app.off_glass = 0
         return

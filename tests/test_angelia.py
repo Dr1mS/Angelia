@@ -571,6 +571,47 @@ class Journals(unittest.TestCase):
         self.assertEqual(self.agy(call, ("GENERIC", []), answer), "idle")
         self.assertIsNone(self.agy(call, age=3600))
 
+    def test_what_a_tool_shows(self):
+        for tool, args, shown in (
+                ("Edit", {"file_path": r"C:\Users\me\secret-client\relay.py"}, "Edit · relay.py"),
+                ("Bash", {"command": "curl -H 'token: abc'", "description": "Run the tests"}, "Bash · Run the tests"),
+                ("Bash", {"command": "curl -H 'token: abc'"}, "Bash"),
+                ("Grep", {"pattern": "password"}, "Grep"),
+                ("mcp__docs__read_page", {"url": "https://example.com/?key=1"}, "Read page"),
+                ("run_command", {"CommandLine": "x --key abc", "toolSummary": '"Build the game"'}, "Run · Build the game"),
+                ("view_file", {"AbsolutePath": '"/home/me/pet.gd"', "toolSummary": "x"}, "Read · pet.gd"),
+                ("Read", None, "Read")):
+            self.assertEqual(relay.describe(tool, args), shown)
+        self.assertLessEqual(len(relay.describe("Bash", {"description": "é" * 90}).encode()), relay.MAX_DOING)
+
+    def test_what_claude_does(self):
+        os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
+        edit = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/a/b.py"}}]}}
+        result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+        prompt = {"type": "user", "message": {"content": "Go on"}}
+        helper = {**edit, "isSidechain": True}
+        self.journal(".claude", "sessions", "1.json", lines=[{"name": "My session", "sessionId": "s1", "status": "busy"}])
+
+        def doing(*lines):
+            self.journal(".claude", "projects", "p", "s1.jsonl", lines=lines)
+            return relay.agents_doing(["my_session"])["my_session"]
+        self.assertEqual(relay.claude_status(), {"my_session": "busy"})
+        self.assertEqual(doing(prompt, edit, result, {"type": "mode"}), "Edit · b.py")
+        self.assertEqual(doing(prompt, edit, result, prompt), "")
+        self.assertEqual(doing(prompt, helper), "")
+        self.assertEqual(relay.agents_doing([]), {})
+
+    def test_what_codex_and_antigravity_do(self):
+        def codex(name, given):
+            self.journal(".codex", "sessions", "2026", "12", "27", "rollout-x-330632d37698.jsonl", lines=[
+                {"type": "event_msg", "payload": {"type": "task_started"}},
+                {"type": "response_item", "payload": {"type": "custom_tool_call", "name": name, "input": given}}])
+            return relay.agents_doing(["codex:330632d37698"])["codex:330632d37698"]
+        self.assertEqual(codex("exec", "const r = await tools.exec_command({cmd: 'secret'})"), "Run")
+        self.assertEqual(codex("apply_patch", "*** Begin Patch\n*** Update File: src/app.py\n@@"), "Edit · app.py")
+        self.agy(("USER_INPUT", []), ("PLANNER_RESPONSE", [{"name": "view_file", "args": {"AbsolutePath": "/a/pet.gd"}}]))
+        self.assertEqual(relay.agents_doing(["agy:6a402a15-b865"]), {"agy:6a402a15-b865": "Read · pet.gd"})
+
 
 class RoundTrip(unittest.TestCase):
     def setUp(self):
@@ -579,12 +620,16 @@ class RoundTrip(unittest.TestCase):
         self.folder = folder.name
         self.vise = FakeVise(self.folder)
         self.lua = self.vise.lua
+        self.doing = {}
+        self.addCleanup(setattr, relay, "FOLLOW_SECONDS", relay.FOLLOW_SECONDS)
+        relay.FOLLOW_SECONDS = 0
         self.d, self.icons = FakeDiaulos(), {"claude": "claude_1.png", "default": "default_1.png"}
         self.r = self.relay()
 
     def relay(self):
         r = relay.Relay(self.d, relay.Game(self.vise.scripts, self.icons, AZERTY), os.path.join(self.folder, "state.json"))
         r.background, r.status = (lambda work: work()), lambda: {"code_dd": "busy"}
+        r.doing = lambda busy: self.doing
         return r
 
     def rounds(self, n=3):
@@ -633,6 +678,74 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(self.lua.value("phone.banners"), [])  # not between two scenes
                 self.rounds(10)
                 self.assertEqual(self.lua.value("phone.banners"), ["The menu is done. How do I go on?"])
+
+    def setting(self, number, times=1):
+        """Change a setting in the app, then leave the app."""
+        self.open_app()
+        self.lua.run('press("UP") press("ENTER")' + ' press("DOWN")' * (number - 1) + ' press("ENTER")' * times)
+        texts = self.lua.value("screen_texts()")
+        self.lua.run('press("BACKSPACE") press("BACKSPACE")')
+        self.assertFalse(self.lua.value("home.overlay"))
+        self.rounds()
+        return texts
+
+    def test_settings_are_kept(self):
+        texts = self.setting(5)
+        self.assertEqual(texts[:3], ["Settings", "Pets on the screen", "Off"])
+        self.assertEqual(texts[9:11], ["Quiet in missions", "Off"])
+        self.assertEqual(self.lua.value("store.settings.quiet"), False)
+        self.lua.run("game = { mission = true }")
+        self.rounds()
+        self.assertEqual(self.lua.value("store.state.player"), "free")
+        self.lua.run("game = { scene = true }")
+        self.rounds()
+        self.assertEqual(self.lua.value("store.state.player"), "busy")
+
+    def test_pets_on_the_screen(self):
+        state = {"code_dd": "busy"}
+        self.icons["claude"] = "angelia_claude_1.png"
+        self.r.status = lambda: state
+        self.doing["code_dd"] = "Edit · relay.py"
+        self.rounds()
+        self.lua.run("home.open = false")
+        self.assertEqual(self.lua.value("screen_texts()"), [])  # off until it is chosen
+        self.lua.run("home.open = true")
+        self.assertIn("At work", self.setting(1))
+        self.assertTrue(self.lua.value("store.state.pets"))
+        self.assertEqual(self.lua.value("screen_texts()"), [])  # not over the phone
+        self.lua.run("home.open = false")
+        self.assertEqual(self.lua.value("screen_texts()"), ["Edit · relay.py", "Claude · Mnemos"])
+        self.doing["code_dd"] = "Bash · Run the tests"  # followed with the app closed
+        self.rounds()
+        self.assertEqual(self.lua.value("screen_texts()")[0], "Bash · Run the tests")
+        self.lua.run("game = { scene = true }")
+        self.rounds()
+        self.assertEqual(self.lua.value("screen_texts()"), [])
+        self.lua.run("game = {}")
+        state["code_dd"] = "idle"
+        self.rounds()
+        self.lua.run("screen_texts()")
+        self.assertEqual(self.lua.value("screen_texts()"), ["Task done!", "Claude · Mnemos"])
+        self.lua.run("for _ = 1, 40 do screen_texts() end")
+        self.assertEqual(self.lua.value("screen_texts()"), [])
+
+    def test_work_is_not_followed_without_app_nor_pets(self):
+        self.rounds()
+        self.doing["code_dd"] = "Edit · relay.py"
+        self.rounds()
+        self.assertEqual({a["doing"] for a in self.r.agents}, {""})
+
+    def test_app_says_what_an_agent_does(self):
+        self.icons["claude"] = "angelia_claude_1.png"
+        self.doing["code_dd"] = "Edit · relay.py"
+        self.open_app()
+        self.assertIn("Edit · relay.py", self.lua.value("screen_texts()"))
+        self.lua.run('press("ENTER")')
+        self.assertIn("Edit · relay.py", self.lua.value("screen_texts()"))
+        self.lua.run('press("BACKSPACE") press("BACKSPACE")')
+        self.setting(4)
+        self.open_app()
+        self.assertNotIn("Edit · relay.py", self.lua.value("screen_texts()"))
 
     def test_no_banner_after_a_mission_for_a_text_read_during_it(self):
         self.lua.run("game = { mission = true }")
@@ -927,7 +1040,7 @@ class RoundTrip(unittest.TestCase):
         self.open_app()
         self.assertTrue(self.lua.value("home.overlay"))
         texts = self.lua.value("screen_texts()")
-        self.assertEqual(texts[:-1], ["Angelia", "3 agents", "Claude · Mnemos", "Working", "Claude · Paros", "Ready",
+        self.assertEqual(texts[:-1], ["Angelia", "3 agents", "Settings", "Claude · Mnemos", "Working", "Claude · Paros", "Ready",
                                       "Antigravity", "Asleep, a message wakes it"])
         self.lua.run('press("BACKSPACE")')
         self.assertFalse(self.lua.value("home.overlay"))

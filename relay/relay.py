@@ -36,6 +36,7 @@ MAX_TEXT = 240     # bytes, a limit of VISE
 MAX_PARTS = 6      # texts per message: a longer one is cut
 MAX_INBOX = 20     # messages handed to the game at once, the others follow
 MAX_WRITERS = 10  # agents remembered because they wrote
+FOLLOW_SECONDS = 1  # between two looks at the work of the agents
 OPEN_REPLY = "Something else..."
 OPEN_REPLY_MAX = 200  # bytes
 WRITE = "to:"      # starts the key of a text the player writes first
@@ -339,21 +340,36 @@ class Diaulos:
             self.watcher.terminate()
 
 
-def claude_status():
-    """{name: "busy" or "idle"} of the Claude Code sessions on this PC."""
-    folder = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"))
+WORK_SECONDS = 600  # a turn with nothing new for that long is over: its program was closed
+MAX_DOING = 60  # letters of what an agent is doing, above its pet
+PLAIN_TOOLS = {  # what the tools of Codex and Antigravity are called above a pet
+    "run_command": "Run", "exec_command": "Run", "shell": "Run", "shell_command": "Run", "view_file": "Read",
+    "replace_file_content": "Edit", "multi_replace_file_content": "Edit", "apply_patch": "Edit",
+    "write_to_file": "Write", "list_dir": "List", "grep_search": "Search", "find_by_name": "Find",
+}
+FILE_ARGS = ("file_path", "notebook_path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory")
+
+
+def claude_folder():
+    return glob.escape(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")))
+
+
+def claude_sessions():
+    """{name: what Claude Code keeps on it} of the sessions on this PC."""
     found = {}
-    for path in glob.glob(os.path.join(glob.escape(folder), "sessions", "*.json")):
+    for path in glob.glob(os.path.join(claude_folder(), "sessions", "*.json")):
         try:
             with open(path, encoding="utf-8") as f:
                 session = json.load(f)
-            found[plain_name(session["name"])] = "busy" if session.get("status") == "busy" else "idle"
+            found[plain_name(session["name"])] = session
         except (OSError, ValueError, KeyError, TypeError):
             pass  # it has just closed, or has no name
     return found
 
 
-WORK_SECONDS = 600  # a turn with nothing new for that long is over: its program was closed
+def claude_status():
+    """{name: "busy" or "idle"} of the Claude Code sessions on this PC."""
+    return {name: "busy" if session.get("status") == "busy" else "idle" for name, session in claude_sessions().items()}
 
 
 def last_lines(path):
@@ -388,29 +404,111 @@ def agy_works(path):
     return False
 
 
-def journals_status():
-    """{address: "busy" or "idle"} of the Codex and Antigravity conversations with a recent step.
-
-    Only the kind of the last steps is looked at, never their text.
-    """
+def journals():
+    """{address: its journal} of the Codex and Antigravity conversations with a recent step."""
     codex = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
     found = {}
-    for kind, works, path in (
-            ("codex", codex_works, os.path.join(glob.escape(codex), "sessions", "*", "*", "*", "rollout-*.jsonl")),
-            ("agy", agy_works, os.path.join(glob.escape(os.path.expanduser("~/.gemini")), "antigravity*", "brain", "*",
-                                            ".system_generated", "logs", "transcript.jsonl"))):
+    for kind, path in (
+            ("codex", os.path.join(glob.escape(codex), "sessions", "*", "*", "*", "rollout-*.jsonl")),
+            ("agy", os.path.join(glob.escape(os.path.expanduser("~/.gemini")), "antigravity*", "brain", "*",
+                                 ".system_generated", "logs", "transcript.jsonl"))):
         for journal in glob.glob(path):
             try:
                 if time.time() - os.path.getmtime(journal) < WORK_SECONDS:
                     name = journal[:-len(".jsonl")][-12:] if kind == "codex" else journal.split(os.sep)[-4]
-                    found[f"{kind}:{name}"] = "busy" if works(journal) else "idle"
+                    found[f"{kind}:{name}"] = journal
             except OSError:
                 pass  # it has just gone
     return found
 
 
+def journals_status():
+    """{address: "busy" or "idle"} of the Codex and Antigravity conversations with a recent step."""
+    found = {}
+    for address, journal in journals().items():
+        try:
+            works = codex_works if address.startswith("codex:") else agy_works
+            found[address] = "busy" if works(journal) else "idle"
+        except OSError:
+            pass
+    return found
+
+
 def agents_status():
     return {**claude_status(), **journals_status()}
+
+
+def describe(tool, args):
+    """A tool as it shows above a pet: "Edit · relay.py", "Bash · Run the tests".
+
+    This goes on a screen that may be filmed: a file without its folder, or the description
+    the agent gave. Never the command, the text searched or the address, which can hold a secret.
+    """
+    args = args if isinstance(args, dict) else {}
+    name = PLAIN_TOOLS.get(tool) or tool.split("__")[-1]
+    if "_" in name:
+        name = name.replace("_", " ").strip().capitalize()
+    path = next((str(args[key]) for key in FILE_ARGS if args.get(key)), "").strip(" \"'/\\")
+    detail = re.split(r"[/\\]", path)[-1] or str(args.get("description") or args.get("toolSummary") or "").strip(" \"")
+    return shorten(" ".join(f"{name} · {detail}".split()) if detail else name, MAX_DOING)
+
+
+def claude_doing(session):
+    """The last tool of this turn, or ""."""
+    name = glob.escape(str(session.get("sessionId")))
+    for path in glob.glob(os.path.join(claude_folder(), "projects", "*", name + ".jsonl")):
+        for step in last_lines(path):
+            message = step.get("message")
+            if step.get("isSidechain") or step.get("isMeta") or not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            tools = [b for b in blocks if b.get("type") == "tool_use"]
+            if step.get("type") == "assistant" and tools:
+                return describe(str(tools[-1].get("name")), tools[-1].get("input"))
+            if step.get("type") == "user" and not any(b.get("type") == "tool_result" for b in blocks):
+                return ""  # what the turn answers
+    return ""
+
+
+def codex_doing(path):
+    for line in last_lines(path):
+        event = line.get("payload") if isinstance(line.get("payload"), dict) else {}
+        if event.get("type") == "task_started":
+            return ""
+        if event.get("type") in ("function_call", "custom_tool_call"):
+            tool, given = str(event.get("name")), str(event.get("arguments") or event.get("input") or "")
+            inside = re.search(r"\btools\.(\w+)", given)  # "exec" runs a script that calls the tools
+            patched = re.search(r"\*\*\* (?:Update|Add|Delete) File: (.+?)(?:\\n|\n|\"|$)", given)
+            if patched:
+                return describe("apply_patch", {"file_path": patched[1]})
+            return describe(inside[1] if inside else tool, {})
+    return ""
+
+
+def agy_doing(path):
+    for step in last_lines(path):
+        calls = step.get("tool_calls")
+        if isinstance(calls, list) and calls and isinstance(calls[-1], dict):
+            return describe(str(calls[-1].get("name")), calls[-1].get("args"))
+        if step.get("type") == "USER_INPUT":
+            return ""
+    return ""
+
+
+def agents_doing(busy):
+    """{name or address: what it is doing} of the agents at work named in `busy`."""
+    found = {}
+    sources = [(name, claude_doing, session) for name, session in claude_sessions().items()]
+    sources += [(address, codex_doing if address.startswith("codex:") else agy_doing, journal)
+                for address, journal in journals().items()]
+    for key, doing, source in sources:
+        if key in busy:
+            try:
+                found[key] = doing(source)
+            except OSError:
+                pass  # it has just gone
+    return found
 
 
 def plain_name(name):
@@ -437,7 +535,8 @@ class Relay:
         self.listed_sessions = self.sessions  # the one self.agents comes from
         self.agents = []  # what the app lists
         self.listed = None  # when the last list was asked for
-        self.background, self.status = in_background, agents_status
+        self.background, self.status, self.doing = in_background, agents_status, agents_doing
+        self.followed = None  # when the work of the agents was last looked at
         self.told = set()  # the agents that know the player is busy
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
@@ -470,34 +569,41 @@ class Relay:
             self.senders = {**known, **{a: folders.get(a, "") for a in waiting}}
         names = contact_names(self.senders, self.chosen)
         return {"messages": [for_game(m, names[m["from"]], self.game.icon(m["from"]))[0] for m in messages],
-                "agents": [{"contact": agent["contact"], "status": agent["status"]} for agent in self.agents],
+                "agents": [{k: agent[k] for k in ("contact", "status", "doing")} for agent in self.agents],
                 "typed": self.typed, "taken": self.state["taken"], "cleared": self.state["cleared"]}
 
     def look(self):
-        """Keep the app's list of agents: often while it is open, now and then otherwise."""
-        is_open = self.game.read().get("app") is True
-        every = 5 if is_open else 60
+        """Keep the list of agents: often while the app is open, less for the pets on the screen."""
+        state = self.game.read()
+        is_open, pets = state.get("app") is True, state.get("pets") is True
+        every = 5 if is_open else 20 if pets else 60
         if self.listed is None or time.monotonic() - self.listed > every:
             self.listed = time.monotonic()
             self.background(self.list_sessions)
-        if not is_open and self.sessions is self.listed_sessions:
-            return
+        follows = is_open or pets
+        if self.sessions is self.listed_sessions:
+            if not follows or self.followed is not None and time.monotonic() - self.followed < FOLLOW_SECONDS:
+                return
+        self.followed = time.monotonic()
         self.listed_sessions = self.sessions
         # Our own address is no agent, and a paired machine is only reached through a session.
         reached = {a: s for a, s in self.sessions.items()
                    if a != ADDRESS and (not a.startswith("remote:") or "/" in a)}
         names = contact_names({a: folder for a, (folder, _) in reached.items()}, self.chosen)
         status = self.status() if reached else {}
+        doing = self.doing([key for key, how in status.items() if how == "busy"]) if follows else {}
         agents = []
         for address, (_, how) in reached.items():
             kind, _, session = address.partition(":")
-            known = status.get(plain_name(session) if kind == "claude" else address)
+            key = plain_name(session) if kind == "claude" else address
+            known = status.get(key)
             agents.append({"address": address, "status": known or ("asleep" if "no process" in how else "idle"),
+                           "doing": doing.get(key) or "",
                            "contact": {"id": contact_id(address), "name": names[address], "subtitle": "Angelia",
                                        "icon": self.game.icon(address)}})
         # Each change makes VISE load the inbox again: follow the work of the agents only
         # when the player is looking.
-        if agents != self.agents and (is_open or self.who(agents) != self.who(self.agents)):
+        if agents != self.agents and (follows or self.who(agents) != self.who(self.agents)):
             self.agents = agents
             self.changed = True
 
