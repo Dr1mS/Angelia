@@ -35,9 +35,26 @@ home = { open = true, launched = false }
 pictures = {}
 hud = nil
 drawn = {}
+glass = { shown = 3, live = {}, target = 0, hand = "phone" } -- the phone's screen: the picture 3 is the game's
+natives = {
+    ["PLAYER::PLAYER_PED_ID"] = function() return "ped" end,
+    ["MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED"] = function() return 99 end,
+    ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND"] = function() return glass.hand end,
+    ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND"] = function() return nil end,
+    ["ENTITY::GET_ENTITY_MODEL"] = function() return 99 end,
+    ["GRAPHICS::_ALLOCATE_RENDER_TARGET"] = function(w, h) glass.live[8] = true return 8 end,
+    ["GRAPHICS::_DEALLOCATE_RENDER_TARGET"] = function(id)
+        assert(glass.live[id] and glass.shown ~= id, "picture freed while shown")
+        glass.live[id] = nil
+    end,
+    ["HUD::_GET_ENTITY_RENDER_TARGET_ID"] = function() return glass.shown end,
+    ["GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY"] = function(phone, index, id) glass.shown = id return 1 end,
+    ["HUD::SET_TEXT_RENDER_ID"] = function(id) glass.target = id end,
+}
 picture = picture or { "0xABC" }
 vise = { log = function() end,
     on_tick = function(f) tick = f end,
+    on_unload = function(f) unload = f end,
     input = {
         is_down = function(key) return down[key] == true end,
         pad_is_down = function(button) return down["pad " .. button] == true end,
@@ -60,10 +77,12 @@ vise = { log = function() end,
         end,
         app_dot = function(id, on) home.dot = on; return true end,
         is_open = function() return home.open end,
-        screen_rect = function() return 0.775, 0.445, 0.175, 0.485 end,
+        app_remove = function(id) home.removed = id return true end,
         overlay_set = function(token, active) home.overlay = active; return true end,
     } },
-    native = { call = function(name, signature, group, action, related)
+    native = { handle_valid = function(handle) return handle == "phone" and home.open end,
+        call = function(name, signature, group, action, related)
+        if natives[name] then return natives[name](group, action, related) end
         assert(name == "PAD::DISABLE_CONTROL_ACTION" and signature == "i32,u32,b->" and related)
         blocked = blocked + 1
     end },
@@ -80,9 +99,13 @@ vise = { log = function() end,
     end } }
 phone = { contacts = {}, refuse = false }
 UI = { ticks = 0, tick = function() UI.ticks = UI.ticks + 1 end, text = function(text) table.insert(drawn, text) end }
-UI.image = function(...) record("image", ...) end
 UI.hud = function(f) hud = f end
-UI.draw = { GAME = { max_per_frame = 360 }, width = function() return 1920 end, height = function() return 1080 end,
+UI.draw = { GAME = { max_per_frame = 360 }, state = { screen_w = 2560, screen_h = 1440 },
+    set_screen = function(w, h) UI.draw.state.screen_w, UI.draw.state.screen_h = w, h end,
+    width = function() return 1080 * UI.draw.state.screen_w / UI.draw.state.screen_h end,
+    height = function() return 1080 end,
+    image = function(...) sprites = sprites + 1 record("image", ...) end,
+    rect = function(...) sprites = sprites + 1 record("rect", ...) end,
     count = function() return sprites end,
     measure = function(text, size) return #text * size * 0.5 end,
     shape = function(...) sprites = sprites + 1 record("shape", ...) end,
@@ -147,7 +170,8 @@ end
 function record(...) table.insert(drawing, { ... }) end
 function screen_texts()
     drawing, shown, sprites = {}, {}, 0
-    hud()
+    hud(0.1)
+    assert(glass.target == 0 and UI.draw.state.screen_w == 2560, "the screen was not given back")
     return shown
 end
 function press(key)
@@ -637,6 +661,40 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.lua.run("home.open = true")
         self.assertEqual(self.lua.value("screen_texts()"), [])
+
+    def test_app_is_on_the_phone(self):
+        self.open_app()
+        self.assertIn("Angelia", self.lua.value("screen_texts()"))
+        self.assertEqual(self.lua.value("glass.shown"), 8)
+        self.lua.run("glass.shown = 4")  # the game shows another screen of its own
+        self.lua.value("screen_texts()")
+        self.assertEqual(self.lua.value("glass.shown"), 8)
+        self.lua.run('press("BACKSPACE")')
+        self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8] == nil")), (4, True))
+        self.lua.run('blocked = 0 down.BACKSPACE = true tick(0.01)')
+        self.assertGreater(self.lua.value("blocked"), 0)  # the key does not close the phone too
+        self.lua.run('down = {} tick(0.01) blocked = 0 tick(0.01)')
+        self.assertEqual(self.lua.value("blocked"), 0)
+        self.open_app()
+        self.lua.value("screen_texts()")
+        self.lua.run("unload()")
+        self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8] == nil")), (4, True))
+
+    def test_app_without_a_phone_in_hand(self):
+        self.open_app()
+        self.lua.run('glass.hand = nil')
+        self.assertEqual(self.lua.value("screen_texts()"), [])
+        self.lua.run("hud(1)")
+        self.assertIn("Angelia", self.lua.value("screen_texts()"))
+        self.assertEqual(self.lua.value("glass.shown"), 3)
+
+    def test_tile_takes_the_new_icon(self):
+        self.rounds()
+        self.assertTrue(self.lua.value("home.removed == nil"))
+        self.icons["default"] = "default_2.png"
+        self.r = self.relay()
+        self.rounds()
+        self.assertEqual(self.lua.value("home.removed"), 7)
 
     def test_app_answers_a_question(self):
         self.d.incoming.put(msg("m1"))

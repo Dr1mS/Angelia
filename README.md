@@ -18,8 +18,8 @@ and back.
 Status: the first round trip worked in the game on December 27, 2026, on a single PC
 (Windows 11, Tequila 0.7.2 in native mode, GTA 6 1.0.2.1, VISE 1.1.0). It has not been tried
 anywhere else. Texts, replies and the reply window work in the game. The app is still being
-tested there: its icon shows up on the home screen, its screens have only passed the tests
-outside the game.
+tested there: it opens and shows your agents, but drawing it on the phone itself has only
+passed the tests outside the game.
 
 This is an unofficial fan project, not affiliated with or endorsed by Anthropic, Rockstar
 Games or Take-Two. The Claude contact picture is fan art of Claude Code's mascot.
@@ -69,8 +69,8 @@ teammate. You can pick an option, but Claude Code's permission prompts stay on t
 Any agent Diaulos connects can write to you: Claude Code, Codex, Antigravity, Mistral Vibe,
 your own scripts. Only Claude Code has been tried in the game.
 
-The pictures are in `game/icons`: `app.png` for the app, `claude.png` for Claude Code,
-`default.png` for the others. Replace them, or add `codex.png`, `agy.png`, `vibe.png` or `ext.png` (square, 256 px
+The pictures are in `game/icons`: `claude.png` for Claude Code, `default.png`
+for the others and the app. Replace them, or add `codex.png`, `agy.png`, `vibe.png` or `ext.png` (square, 256 px
 is plenty), then restart the relay.
 
 ## Limits
@@ -81,6 +81,8 @@ is plenty), then restart the relay.
 - One question at a time per session. The next one waits for your reply.
 - Conversations sit at the bottom of the Messages list: VISE adds them after the game's own
   ([VISE issue 554](https://github.com/letilav0/VISE/issues/554)).
+- The app takes the phone's screen while it is open. The game's own button hints stay in the
+  corner. If no phone is found in the character's hand, the app shows as a panel on the left.
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
   for all mods. In a long conversation, only the last texts are shown.
 - The reply window needs the game in borderless or windowed mode.
@@ -121,7 +123,9 @@ Stop the relay, then delete the files whose name starts with `angelia` and
 ## License
 
 [Apache-2.0](LICENSE). The mod calls [VISE](https://github.com/letilav0/VISE) (MIT) and
-ships none of its files.
+ships none of its files. Drawing the app on the phone's screen was learned from
+[VIPhoneApp](https://github.com/grosskeks/VIPhoneApp) (CC BY 4.0) and
+[Snake](https://github.com/grosskeks/Snake) (MIT), by grosskeks.
 
 ## Tests
 

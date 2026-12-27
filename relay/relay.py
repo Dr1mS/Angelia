@@ -222,7 +222,7 @@ class Game:
         # The game only loads .luau files: it never sees the temporary one.
         with open(self.inbox + ".tmp", "w", encoding="utf-8", newline="\n") as f:
             f.write(INBOX % to_lua({"number": number, "keys": self.keys, "window": self.window,
-                                    "app_icon": self.icons.get("app") or self.icons["default"], **inbox}))
+                                    "app_icon": self.icons["default"], **inbox}))
         os.replace(self.inbox + ".tmp", self.inbox)
         self.number = number
 

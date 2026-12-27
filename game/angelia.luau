@@ -105,6 +105,19 @@ local GAME_ACTIONS = {
     0xF19BE385, -- context_secondary
     0xD82E0BD2, -- frontend_pause
     0x4A903C11, -- frontend_pause_alternate
+    0x8CFFE0A1, -- frontend_nav_up
+    0x78114AB3, -- frontend_nav_down
+    0x877F1027, -- frontend_nav_left
+    0x08BD758C, -- frontend_nav_right
+    0xD2EE3B1E, -- cellphone_up
+    0x82196002, -- cellphone_down
+    0x3ABBE990, -- cellphone_left
+    0xD25EFDCD, -- cellphone_right
+    0xDC264018, -- cellphone_select
+    0xD2C28BB4, -- cellphone_option
+    0xBE354011, -- cellphone_extra_option
+    0xCB4E1798, -- cellphone_scroll_forward
+    0x47CD0F3B, -- cellphone_scroll_backward
 }
 
 local APP_ID = "angelia"
@@ -546,8 +559,111 @@ local function app_rows()
     return rows
 end
 
+-- The app is drawn in a picture of its own, that the game shows on the phone in the
+-- character's hand. Learned from VIPhoneApp and Snake, by grosskeks.
+local GLASS_W, GLASS_H, GLASS_FORMAT = 690, 1206, 28
+local glass -- while the phone shows the app: { id, phone, before = the picture it showed }
+local failed = {} -- native name -> true, to log it once
+
+-- Whether the call worked, and what it returned.
+local function native(name, signature, ...)
+    local ok, value = pcall(vise.native.call, name, signature, ...)
+    if not ok and not failed[name] then
+        failed[name] = true
+        vise.log("angelia: " .. name .. ": " .. tostring(value))
+    end
+    return ok, value
+end
+
+local function phone_in_hand()
+    local ok, ped = native("PLAYER::PLAYER_PED_ID", "->h")
+    local known, model = native("MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED", "h->u32", ok and ped or nil)
+    if not ok or not known then
+        return nil
+    end
+    for _, hand in ipairs({
+        "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND",
+        "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND",
+    }) do
+        local held, entity = native(hand, "h->h", ped)
+        if held and type(entity) == "string" and vise.native.handle_valid(entity) then
+            local read, its_model = native("ENTITY::GET_ENTITY_MODEL", "h->u32", entity)
+            if read and its_model == model then
+                return entity
+            end
+        end
+    end
+    return nil
+end
+
+local function shown_on(phone)
+    local ok, id = native("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", phone, 0)
+    return ok and id or nil
+end
+
+local function show_on(phone, id)
+    native("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone, 0, id) -- vise-validate: ignore
+end
+
+-- Gives the phone its own screen back.
+local function leave_glass()
+    if glass == nil then
+        return
+    end
+    local old = glass
+    glass = nil
+    if old.before ~= nil and vise.native.handle_valid(old.phone) and shown_on(old.phone) == old.id then
+        show_on(old.phone, old.before)
+    end
+    native("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", old.id)
+end
+
+-- Draws with `paint` on the phone. False when there is no phone to draw on.
+local function draw_on_glass(paint)
+    local phone = phone_in_hand()
+    if glass ~= nil and glass.phone ~= phone then
+        leave_glass()
+    end
+    if phone == nil then
+        return false
+    end
+    if glass == nil then
+        local ok, id = native("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", GLASS_W, GLASS_H, GLASS_FORMAT, false)
+        if not ok or type(id) ~= "number" or id < 0 then
+            return false
+        end
+        glass = { id = id, phone = phone }
+        vise.log("angelia: drawing on the phone, picture " .. id)
+    end
+    if not native("HUD::SET_TEXT_RENDER_ID", "i32->", glass.id) then
+        return false
+    end
+    local w, h = UI.draw.state.screen_w, UI.draw.state.screen_h
+    UI.draw.set_screen(GLASS_W, GLASS_H)
+    local ok, err = pcall(paint, 0, 0, UI.draw.width(), UI.draw.height())
+    UI.draw.set_screen(w, h)
+    native("HUD::SET_TEXT_RENDER_ID", "i32->", 0)
+    if not ok then
+        leave_glass()
+        error(err, 0)
+    end
+    -- The game puts its own picture back when a screen of the phone opens.
+    local id = shown_on(phone)
+    if id ~= nil and id ~= glass.id then
+        if id >= 0 then
+            glass.before = id
+        end
+        show_on(phone, glass.id)
+    end
+    return true
+end
+
 local function set_app(open)
     app.open, app.agent, app.selected, app.wait = open, nil, 1, 0.25
+    app.off_glass, app.leaving = 0, not open
+    if not open then
+        leave_glass()
+    end
     vise.log("angelia: app " .. (open and "opened" or "closed"))
     pcall(vise.gameui.phone.overlay_set, APP_KIND, open, "Angelia")
     publish()
@@ -559,9 +675,13 @@ end
 
 local function run_app(dt)
     local phone = vise.gameui.phone
+    local launched = app.tile ~= nil and phone.app_poll(app.tile) == app.tile
     if not app.open then
-        if app.tile ~= nil and phone.app_poll(app.tile) == app.tile then
+        if launched then
             set_app(true)
+        elseif app.leaving then -- the key that closed the app must not close the phone too
+            app.leaving = vise.input.is_down("BACKSPACE") or vise.input.pad_is_down("B")
+            block_game()
         end
         return
     end
@@ -604,10 +724,14 @@ local function keep_tile()
         return
     end
     local phone = vise.gameui.phone
+    if app.tile ~= nil and app.tile_icon ~= app.icon and not app.open then
+        pcall(phone.app_remove, app.tile)
+        app.tile, app.dot = nil, nil
+    end
     if app.tile == nil then
         local ok, id = pcall(phone.app_add, APP_ID, "Angelia", icons[app.icon])
         if ok and type(id) == "number" and id > 0 then
-            app.tile = id
+            app.tile, app.tile_icon = id, app.icon
         end
         return
     end
@@ -663,7 +787,11 @@ end
 
 local function draw_agent(agent, x, y, u)
     local status, left = status_of(agent), x + 52 * u
-    UI.image(agent.contact.icon, x, y, 40 * u, 40 * u)
+    local file = agent.contact.icon
+    if icons[file] then
+        local name = string.gsub(file, "%.png$", "")
+        UI.draw.image({ key = icons[file], name = name }, x, y, 40 * u, 40 * u)
+    end
     put(agent.contact.name, left, y + 1 * u, 16 * u, WHITE, { face = "bold", max_width = 230 * u })
     UI.draw.shape("circle", left, y + 25 * u, 9 * u, 9 * u, status[2])
     put(status[1], left + 14 * u, y + 21 * u, 13 * u, GREY)
@@ -737,17 +865,9 @@ local function draw_talk(agent, x, top, w, bottom, u)
     end
 end
 
-local function draw_app()
-    if not app.open or typing ~= nil then
-        return
-    end
-    local x, y, w, h = vise.gameui.phone.screen_rect()
-    if type(x) ~= "number" or type(h) ~= "number" then
-        return
-    end
-    x, y, w, h = x * UI.draw.width(), y * UI.draw.height(), w * UI.draw.width(), h * UI.draw.height()
-    local u = w / 336 -- the phone is 336 units wide on a 16:9 screen
-    UI.draw.round_rect(x, y, w, h, 22 * u, BACK)
+local function paint_app(x, y, w, h)
+    local u = w / 336 -- the app is 336 units wide
+    UI.draw.rect(x, y, w, h, BACK)
     local left, inside, bottom = x + 14 * u, w - 28 * u, y + h - 30 * u
     local agent = app.agent and agent_of(app.agent)
     if agent == nil then
@@ -756,6 +876,23 @@ local function draw_app()
         draw_talk(agent, left, y + 18 * u, inside, bottom, u)
     end
     put("Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
+end
+
+local function draw_app(dt)
+    if not app.open or typing ~= nil then
+        return
+    end
+    if draw_on_glass(paint_app) then
+        app.off_glass = 0
+        return
+    end
+    -- No phone to draw on for a second: a panel on the left of the screen.
+    app.off_glass = app.off_glass + dt
+    if app.off_glass > 1 then
+        local h = UI.draw.height() * 0.6
+        local w = h * GLASS_W / GLASS_H
+        paint_app(UI.draw.width() * 0.1, UI.draw.height() * 0.2, w, h)
+    end
 end
 
 UI.hud(draw_app)
@@ -771,5 +908,7 @@ vise.on_tick(function(dt)
         keep_tile()
     end
 end)
+
+vise.on_unload(leave_glass)
 
 vise.log("angelia: ready")
