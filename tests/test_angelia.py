@@ -275,10 +275,11 @@ class FakeVise:
 class FakeDiaulos:
     def __init__(self):
         self.incoming, self.sent, self.closed = relay.queue.Queue(), [], False
+        self.hidden = {"codex:330632d37698": ("demo", "Codex: wakes on message")}  # only listed with --all
         self.live = {"claude:code-dd": ("Mnemos", "wakes on message"), "claude:other_one": ("Paros", "wakes on message")}
 
-    def sessions(self):
-        return self.live
+    def sessions(self, writers=()):
+        return {**self.live, **{a: s for a, s in self.hidden.items() if a in writers}}
 
     def send(self, to, body):
         if self.closed:
@@ -343,6 +344,15 @@ class Text(unittest.TestCase):
             self.assertEqual(relay.Diaulos("bridge.py").sessions(), {
                 "claude:a_b": ("Paros", "Claude Code inbox: wakes on message"),
                 "codex:9da5ac22b4e6": ("web", "Codex: wakes on message")})
+
+    def test_writers_diaulos_leaves_out(self):
+        answers = {("list",): "claude:a_b  C:\\Code\\Paros  wakes on message\n",
+                   ("list", "--all"): "codex:1  /home/me/web  Codex: wakes on message\ncodex:2  /old  Codex: wakes on message\n"}
+        run = lambda command, **_: mock.Mock(stdout=answers[tuple(command[2:])])
+        with mock.patch.object(relay.subprocess, "run", side_effect=run):
+            d = relay.Diaulos("bridge.py")
+            self.assertEqual(list(d.sessions()), ["claude:a_b"])
+            self.assertEqual(list(d.sessions(["codex:1", "claude:closed"])), ["claude:a_b", "codex:1"])
 
     def test_chosen_name(self):
         self.assertEqual(relay.chosen_name("claude:a=b=Boss"), ("claude:a=b", "Boss"))
@@ -455,7 +465,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(to, "claude:code-dd")
         self.assertIn("m1", body)
         self.assertTrue(body.endswith("2) The docs"))
-        self.assertEqual(self.r.state, {"messages": [], "replies": [], "taken": []})
+        self.assertEqual(self.r.state, {"messages": [], "replies": [], "taken": [], "writers": ["claude:code-dd"]})
 
     def test_open_reply(self):
         self.d.incoming.put(msg("m1"))
@@ -665,6 +675,17 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.lua.run("home.open = true")
         self.assertEqual(self.lua.value("screen_texts()"), [])
+
+    def test_app_keeps_an_agent_that_wrote(self):
+        self.d.incoming.put(msg("m1", sender="codex:330632d37698"))
+        self.open_app()
+        self.assertIn("Codex", self.lua.value("screen_texts()"))
+        self.lua.run("pick(1, 1)")
+        self.rounds(6)
+        self.assertEqual(self.r.state["messages"], [])
+        self.r = self.relay()
+        self.rounds(6)
+        self.assertIn("Codex", self.lua.value("screen_texts()"))
 
     def test_app_is_on_the_phone(self):
         self.open_app()

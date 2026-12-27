@@ -34,6 +34,7 @@ MAX_LABEL = 63     # bytes, a limit of VISE
 MAX_TEXT = 240     # bytes, a limit of VISE
 MAX_PARTS = 6      # texts per message: a longer one is cut
 MAX_INBOX = 20     # messages handed to the game at once, the others follow
+MAX_WRITERS = 10  # agents remembered because they wrote
 OPEN_REPLY = "Something else..."
 OPEN_REPLY_MAX = 200  # bytes
 WRITE = "to:"      # starts the key of a text the player writes first
@@ -310,9 +311,19 @@ class Diaulos:
             print(f"reply to {to} not delivered: {done.stderr.strip()}", flush=True)
         return done.returncode == 0
 
-    def sessions(self):
-        """{address: (project folder, how it wakes)} of the sessions Diaulos can reach."""
-        done = subprocess.run([sys.executable, self.bridge, "list"], encoding="utf-8",
+    def sessions(self, writers=()):
+        """{address: (project folder, how it wakes)} of the sessions Diaulos can reach.
+
+        Its list leaves some out, such as `codex exec` runs: the `writers` are looked up too.
+        """
+        found = self._list()
+        if any(address not in found for address in writers):
+            everything = self._list("--all")
+            found.update({a: everything[a] for a in writers if a in everything})
+        return found
+
+    def _list(self, *options):
+        done = subprocess.run([sys.executable, self.bridge, "list", *options], encoding="utf-8",
                               capture_output=True, timeout=60)
         # address  "title, for some"  folder  how it wakes
         rows = [line.split("  ") for line in done.stdout.splitlines()]
@@ -363,13 +374,15 @@ class Relay:
         self.listed = None  # when the last list was asked for
         self.background, self.status = in_background, claude_status
         # "taken": the texts written from the app that are sent, until the game forgets them.
-        self.state = {"messages": [], "replies": [], "taken": []}
+        # "writers": the last agents that wrote to the player.
+        self.state = {"messages": [], "replies": [], "taken": [], "writers": []}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.state.update(json.load(f))
         self.changed = True
 
     def save(self):
+        self.state["writers"] = self.writers()
         with open(self.path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(self.state, f, ensure_ascii=False, indent=1)
         os.replace(self.path + ".tmp", self.path)
@@ -380,7 +393,7 @@ class Relay:
         waiting = [m["from"] for m in messages]
         if any(address not in self.senders for address in waiting):
             # Forget the closed sessions: one that was renamed must not count twice.
-            folders = {a: folder for a, (folder, _) in self.diaulos.sessions().items()}
+            folders = {a: folder for a, (folder, _) in self.diaulos.sessions(waiting).items()}
             known = {a: f for a, f in self.senders.items() if a in folders or a in waiting}
             self.senders = {**known, **{a: folders.get(a, "") for a in waiting}}
         names = contact_names(self.senders, self.chosen)
@@ -421,7 +434,10 @@ class Relay:
         return [agent["contact"] for agent in agents]
 
     def list_sessions(self):
-        self.sessions = self.diaulos.sessions()
+        self.sessions = self.diaulos.sessions(self.writers())
+
+    def writers(self):
+        return list(dict.fromkeys(self.state["writers"] + [m["from"] for m in self.state["messages"]]))[-MAX_WRITERS:]
 
     def agent(self, key):
         """The agent a "to:<contact id>" key names, or None."""
@@ -481,6 +497,8 @@ class Relay:
                 continue
             print(f"message from {msg['from']}", flush=True)
             self.state["messages"].append({k: msg[k] for k in ("id", "from", "body")})
+            if msg["from"] not in self.sessions:
+                self.listed = None  # look at once: the app must show who writes
             self.save()
 
     def collect(self):

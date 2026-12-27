@@ -67,11 +67,12 @@ A message without numbered choices arrives as a plain text, handy for "I'm done"
 teammate. You can pick an option, but Claude Code's permission prompts stay on the PC.
 
 Any agent Diaulos connects can write to you: Claude Code, Codex, Antigravity, Mistral Vibe,
-your own scripts. Only Claude Code has been tried in the game.
+your own scripts. Claude Code, Codex and Antigravity have been tried with the game.
 
-The pictures are in `game/icons`: `claude.png` for Claude Code, `default.png`
-for the others and the app. Replace them, or add `codex.png`, `agy.png`, `vibe.png` or `ext.png` (square, 256 px
-is plenty), then restart the relay.
+The pictures are in `game/icons`: `claude.png` for Claude Code, `codex.png`, `agy.png` for
+Antigravity, `vibe.png`, and `default.png` for the others and the app. Replace them, or add
+`ext.png` for your scripts (256 px, with transparent corners: the phone does not round them),
+then restart the relay.
 
 ## Limits
 
