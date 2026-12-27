@@ -940,7 +940,6 @@ end
 -- The kit draws with the game's own sprites, one for each letter, and the game shows 400 a
 -- frame for all mods. The kit stops at 360: what matters is drawn first.
 local LAST_SPRITES = 15 -- kept for the line at the bottom
-local PETS_LISTED = 5 -- with more agents, the list keeps their pictures: a pet takes ten sprites
 local WHITE, GREY = { 255, 255, 255 }, { 178, 168, 194 }
 local BACK, ROW, PICKED, ACCENT = { 23, 19, 31 }, { 36, 30, 48 }, { 74, 46, 54 }, { 217, 119, 87 }
 local THEIRS, MINE = { 51, 43, 69 }, { 184, 92, 61 }
@@ -978,8 +977,57 @@ end
 
 -- The pet of an agent, drawn from the blocks of Paros (https://github.com/Dr1mS/Paros). Each block
 -- is one sprite. { x, y, w, h } in blocks, from the middle of the feet, y negative upward.
-local PETS = { claude = { 217, 119, 87 } } -- kind of agent -> its color
-local PET_EYE, PET_SIGN = { 31, 30, 29 }, { 255, 93, 115 }
+local PET_SIGN, PET_GOLD, PET_DARK = { 255, 93, 115 }, { 242, 194, 48 }, { 31, 30, 29 }
+local PETS = { -- by kind of agent; the others keep their picture
+    claude = {
+        color = { 217, 119, 87 },
+        body = { { -6, -10, 12, 8 } },
+        legs = { { -5, -2, 1, 2 }, { -3, -2, 1, 2 }, { 2, -2, 1, 2 }, { 4, -2, 1, 2 } },
+        arms = { { -8, -6 }, { 6, -6 } },
+        eyes = { { -4, -8 }, { 3, -8 } }, eye = PET_DARK,
+        top = -10,
+    },
+    codex = { -- a small terminal: its eyes are the prompt, ">" and a cursor
+        color = { 62, 178, 128 },
+        body = {
+            { -6, -10, 12, 8 }, { -5, -9, 10, 5.5, { 16, 44, 42 } },
+            { -0.35, -11.6, 0.7, 1.6 }, { -0.9, -13, 1.8, 1.6, PET_GOLD },
+        },
+        legs = { { -4, -2, 2, 2 }, { 2, -2, 2, 2 } },
+        arms = { { -8, -6 }, { 6, -6 } },
+        eyes = { { -4, -8 }, { 3, -8 } }, eye = { 140, 240, 192 }, prompt = true,
+        top = -13,
+    },
+    agy = { -- the "A" of Paros, one cell a block. Its arms only show while they are up
+        color = { 74, 126, 228 }, body = {}, legs = {},
+        arms = { { -6, -6, { 124, 194, 81 } }, { 4, -6, { 156, 91, 151 } } }, hides_arms = true,
+        eyes = { { -2, -7 }, { 1, -7 } }, eye = PET_DARK, narrow = true,
+        top = -10,
+    },
+}
+local AGY_ROWS = { -- the top row is 10 blocks high, and the last two are the legs
+    "------ ------ ------ ------ ------ f2922e f07236 ------ ------ ------ ------ ------",
+    "------ ------ ------ ------ dbb131 f6912e f37337 f0583b ------ ------ ------ ------",
+    "------ ------ ------ 9ec345 b5b43e e2993d f67a34 f86a35 ef5442 ------ ------ ------",
+    "------ ------ ------ 86c64e 75b45e cc954d ef7947 e16652 e14f59 ------ ------ ------",
+    "------ ------ 7cc251 71c25c 5ca98f 5c91b3 8373b0 746fc3 995da8 9c5b97 ------ ------",
+    "------ ------ 80c654 54b881 4097de ------ ------ 4a7ee4 706ece 8f64b4 ------ ------",
+    "------ ------ 61c37d 43aeab ------ ------ ------ ------ 4a80ea 6c73d8 ------ ------",
+    "------ 6dc694 62bad5 47a8dc ------ ------ ------ ------ 3d89fb 4a81f0 6579e1 ------",
+    "------ 6bc7a3 64b6f6 ------ ------ ------ ------ ------ ------ 3886fb 4881f4 ------",
+    "67b9f4 64b6f6 ------ ------ ------ ------ ------ ------ ------ ------ 3883f9 3d85fc",
+}
+for row, cells in ipairs(AGY_ROWS) do
+    local column = 0
+    for cell in string.gmatch(cells, "%S+") do
+        local r, g, b = string.match(cell, "^(%x%x)(%x%x)(%x%x)$")
+        if r then
+            local part = { column - 6, row - 11, 1, 1, { tonumber(r, 16), tonumber(g, 16), tonumber(b, 16) } }
+            table.insert(row <= 8 and PETS.agy.body or PETS.agy.legs, part)
+        end
+        column = column + 1
+    end
+end
 local PET_SPARKS = { { -9, -14 }, { 8, -15 }, { -5, -17 }, { 5, -18 } }
 local CHEER_SECONDS = 3
 local pets = { clock = 0, was = {}, cheer = {} } -- by contact id: the last status, and until when it cheers
@@ -991,7 +1039,8 @@ end
 -- `b` is the size of a block. The feet stand at x, y.
 local function draw_pet(agent, x, y, b)
     local id, status, t = agent.contact.id, status_of(agent), pets.clock
-    local color = PETS[kind_of(agent)]
+    local pet = PETS[kind_of(agent)]
+    local color = pet.color
     if pets.was[id] == STATUS.busy and status == STATUS.idle then
         pets.cheer[id] = t + CHEER_SECONDS -- it has just finished
     end
@@ -1020,27 +1069,47 @@ local function draw_pet(agent, x, y, b)
         UI.draw.rect(x + bx * b, y + by * b, w * b, h * b, c)
     end
     if not seated then
-        for _, leg in ipairs({ -5, -3, 2, 4 }) do
-            block(leg, -2 - lift, 1, 2 + rise, color)
+        for _, leg in ipairs(pet.legs) do
+            if leg[2] == -2 then -- hangs from the body
+                block(leg[1], -2 - lift, leg[3], leg[4] + rise, leg[5] or color)
+            else
+                block(leg[1], leg[2] - hop, leg[3], leg[4], leg[5] or color)
+            end
         end
     end
-    block(-6, -10 - lift, 12, 8, color)
-    block(-8, -6 - lift - arms[1], 2, 2, color)
-    block(6, -6 - lift - arms[2], 2, 2, color)
+    for _, part in ipairs(pet.body) do
+        block(part[1], part[2] - lift, part[3], part[4], part[5] or color)
+    end
+    for i, arm in ipairs(pet.arms) do
+        if arms[i] > 0 or not pet.hides_arms then
+            block(arm[1], arm[2] - lift - arms[i], 2, 2, arm[3] or color)
+        end
+    end
     local closed = sleeps or t % 3.7 < 0.12
-    for _, eye in ipairs({ -4, 3 }) do
+    if pet.narrow or pet.prompt then
+        look_x, look_y = look_x * 0.5, look_y * 0.5
+    end
+    for i, eye in ipairs(pet.eyes) do
+        local ex, ey = eye[1] + look_x, eye[2] - lift + look_y
         if closed then
-            block(eye + look_x - 0.25, -7 - lift, 1.5, 0.4, PET_EYE)
-        else
-            block(eye + look_x, -8 - lift + look_y, 1, 2, PET_EYE)
+            block(ex - 0.25, eye[2] + 1 - lift, 1.5, 0.4, pet.eye)
+        elseif not pet.prompt then
+            block(ex, ey, 1, 2, pet.eye)
+        elseif i == 1 then
+            for step, dx in ipairs({ 0, 0.8, 0 }) do -- the ">"
+                block(ex + dx, ey - 1 + step * 0.8, 0.8, 0.8, pet.eye)
+            end
+        elseif not works or t % 0.8 < 0.5 then -- the cursor blinks while it works
+            block(ex - 1, ey + 1.4, 2, 0.8, pet.eye)
         end
     end
+    local above = pet.top + 10 - lift -- what floats over its head
     if asks and t % 0.6 < 0.4 then
-        block(-0.5, -15.5 - lift, 1, 2.5, PET_SIGN)
-        block(-0.5, -12.5 - lift, 1, 1, PET_SIGN)
+        block(-0.5, -15.5 + above, 1, 2.5, PET_SIGN)
+        block(-0.5, -12.5 + above, 1, 1, PET_SIGN)
     elseif works then
         for i = 0, math.floor(t * 2.5) % 4 - 1 do
-            block(-2.4 + i * 2, -12.5 - lift, 0.8, 0.8, color)
+            block(-2.4 + i * 2, -12.5 + above, 0.8, 0.8, color)
         end
     elseif sleeps then
         for i = 0, 2 do
@@ -1050,7 +1119,7 @@ local function draw_pet(agent, x, y, b)
     elseif cheers then
         for i, spark in ipairs(PET_SPARKS) do
             if (t * 3 + i / 4) % 1 < 0.6 then
-                block(spark[1], spark[2], 0.9, 0.9, { 242, 194, 48 })
+                block(spark[1], spark[2] + pet.top + 10, 0.9, 0.9, PET_GOLD)
             end
         end
     end
@@ -1082,6 +1151,17 @@ local function first_row(room)
     return math.max(app.selected - room + 1, 1)
 end
 
+-- Whether the list can show the pets: with many agents it keeps their pictures.
+local function pets_fit_in(first, last)
+    local sprites = UI.draw.count() + 7 -- the frame of the selected row
+    for i = first, last do
+        local pet = PETS[kind_of(agents[i])]
+        local letters = string.gsub(agents[i].contact.name .. status_of(agents[i])[1], "%s", "")
+        sprites = sprites + 8 + #letters + (pet and #pet.body + #pet.legs + 10 or 1)
+    end
+    return sprites <= UI.draw.GAME.max_per_frame - LAST_SPRITES
+end
+
 local function draw_list(x, top, w, bottom, u)
     put("Angelia", x, top, 26 * u, WHITE, { face = "bold" })
     put(#agents == 1 and "1 agent" or #agents .. " agents", x, top + 32 * u, 14 * u, GREY)
@@ -1091,8 +1171,9 @@ local function draw_list(x, top, w, bottom, u)
     end
     local room = math.max(math.floor((bottom - y) / step), 1)
     local first = first_row(room)
-    local pets_fit = #agents <= PETS_LISTED
-    for i = first, math.min(first + room - 1, #agents) do
+    local last = math.min(first + room - 1, #agents)
+    local pets_fit = pets_fit_in(first, last)
+    for i = first, last do
         draw_row(x, y, w, 58 * u, u, i == app.selected)
         draw_agent(agents[i], x + 9 * u, y + 9 * u, u, pets_fit)
         y = y + step

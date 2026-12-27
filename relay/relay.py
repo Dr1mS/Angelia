@@ -352,6 +352,66 @@ def claude_status():
     return found
 
 
+WORK_SECONDS = 600  # a turn with nothing new for that long is over: its program was closed
+
+
+def last_lines(path):
+    """The last lines of a journal of JSON lines, the newest first."""
+    with open(path, "rb") as f:
+        f.seek(max(os.path.getsize(path) - 300_000, 0))
+        for line in reversed(f.read().splitlines()):
+            try:
+                step = json.loads(line)
+            except ValueError:
+                continue  # cut, or being written
+            if isinstance(step, dict):
+                yield step
+
+
+def codex_works(path):
+    """Codex writes when each turn starts and ends."""
+    for line in last_lines(path):
+        event = line.get("payload")
+        event = event.get("type") if line.get("type") == "event_msg" and isinstance(event, dict) else None
+        if event in ("task_complete", "turn_aborted"):
+            return False
+        if event == "task_started":
+            return True
+    return True  # a long turn
+
+
+def agy_works(path):
+    """An answer that calls no tool ends the turn."""
+    for step in last_lines(path):
+        return step.get("type") != "PLANNER_RESPONSE" or bool(step.get("tool_calls"))
+    return False
+
+
+def journals_status():
+    """{address: "busy" or "idle"} of the Codex and Antigravity conversations with a recent step.
+
+    Only the kind of the last steps is looked at, never their text.
+    """
+    codex = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    found = {}
+    for kind, works, path in (
+            ("codex", codex_works, os.path.join(glob.escape(codex), "sessions", "*", "*", "*", "rollout-*.jsonl")),
+            ("agy", agy_works, os.path.join(glob.escape(os.path.expanduser("~/.gemini")), "antigravity*", "brain", "*",
+                                            ".system_generated", "logs", "transcript.jsonl"))):
+        for journal in glob.glob(path):
+            try:
+                if time.time() - os.path.getmtime(journal) < WORK_SECONDS:
+                    name = journal[:-len(".jsonl")][-12:] if kind == "codex" else journal.split(os.sep)[-4]
+                    found[f"{kind}:{name}"] = "busy" if works(journal) else "idle"
+            except OSError:
+                pass  # it has just gone
+    return found
+
+
+def agents_status():
+    return {**claude_status(), **journals_status()}
+
+
 def plain_name(name):
     """A session's name as its Diaulos address may write it."""
     return re.sub(r"\W+", "_", name).strip("_").lower()
@@ -376,7 +436,7 @@ class Relay:
         self.listed_sessions = self.sessions  # the one self.agents comes from
         self.agents = []  # what the app lists
         self.listed = None  # when the last list was asked for
-        self.background, self.status = in_background, claude_status
+        self.background, self.status = in_background, agents_status
         self.told = set()  # the agents that know the player is busy
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
@@ -430,7 +490,7 @@ class Relay:
         agents = []
         for address, (_, how) in reached.items():
             kind, _, session = address.partition(":")
-            known = status.get(plain_name(session)) if kind == "claude" else None
+            known = status.get(plain_name(session) if kind == "claude" else address)
             agents.append({"address": address, "status": known or ("asleep" if "no process" in how else "idle"),
                            "contact": {"id": contact_id(address), "name": names[address], "subtitle": "Angelia",
                                        "icon": self.game.icon(address)}})

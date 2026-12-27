@@ -484,6 +484,53 @@ class Setup(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.isfile(LUA), "no Lua 5.4 library")
+class Journals(unittest.TestCase):
+    """What Codex and Antigravity write of their turns."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = folder.name
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.update(HOME=self.home, USERPROFILE=self.home)
+        os.environ.pop("CODEX_HOME", None)
+
+    def journal(self, *path, lines=(), end="\n", age=0):
+        path = os.path.join(self.home, *path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(line) for line in lines) + end)
+        os.utime(path, (time.time() - age,) * 2)
+
+    def codex(self, *events, **options):
+        self.journal(".codex", "sessions", "2026", "12", "27", "rollout-2026-12-27T17-46-50-01a2-4a0e-330632d37698.jsonl",
+                     lines=[{"type": "event_msg", "payload": {"type": event}} for event in events]
+                     + [{"type": "world_state"}], **options)
+        return relay.journals_status().get("codex:330632d37698")
+
+    def agy(self, *steps, **options):
+        self.journal(".gemini", "antigravity-cli", "brain", "6a402a15-b865", ".system_generated", "logs", "transcript.jsonl",
+                     lines=[{"type": kind, "tool_calls": calls} for kind, calls in steps], **options)
+        return relay.journals_status().get("agy:6a402a15-b865")
+
+    def test_codex(self):
+        self.assertEqual(relay.journals_status(), {})
+        self.assertEqual(self.codex("task_complete", "task_started", "token_count"), "busy")
+        self.assertEqual(self.codex("task_started", "task_complete"), "idle")
+        self.assertEqual(self.codex("task_started", "turn_aborted"), "idle")
+        self.assertEqual(self.codex("task_started", end='\n{"type": "event_m'), "busy")  # a line being written
+        self.assertIsNone(self.codex("task_started", age=3600))  # closed in the middle of a turn
+
+    def test_antigravity(self):
+        answer, call = ("PLANNER_RESPONSE", []), ("PLANNER_RESPONSE", [{"name": "run_command"}])
+        self.assertEqual(self.agy(answer, ("USER_INPUT", [])), "busy")
+        self.assertEqual(self.agy(("USER_INPUT", []), call), "busy")
+        self.assertEqual(self.agy(call, ("GENERIC", [])), "busy")
+        self.assertEqual(self.agy(call, ("GENERIC", []), answer), "idle")
+        self.assertIsNone(self.agy(call, age=3600))
+
+
 class RoundTrip(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -996,15 +1043,37 @@ class RoundTrip(unittest.TestCase):
 
     def test_other_agents_and_long_lists_keep_their_pictures(self):
         self.icons["claude"] = "angelia_claude_1.png"
-        self.d.live["codex:abc"] = ("Mnemos", "wakes on message")
+        self.d.live["vibe:abc"] = ("Mnemos", "wakes on message")
         self.open_app()
         self.lua.run("screen_texts()")
         self.assertEqual([d[0] for d in self.lua.value("drawing")].count("image"), 1)
-        self.d.live.update({f"claude:s{i}": ("Paros", "wakes on message") for i in range(3)})
+        self.icons["agy"] = "angelia_agy_1.png"
+        self.d.live.update({f"agy:s{i}": ("Paros", "wakes on message") for i in range(5)})
         self.r.listed = None
         self.rounds()
         self.lua.run("screen_texts()")
-        self.assertEqual([d[0] for d in self.lua.value("drawing")].count("image"), 6)
+        self.assertGreater([d[0] for d in self.lua.value("drawing")].count("image"), 4)
+        self.assertLessEqual(self.lua.value("sprites"), 360)
+
+    def test_each_kind_of_agent_has_its_pet(self):
+        for kind, color in (("claude", [217, 119, 87]), ("codex", [62, 178, 128]), ("agy", [242, 146, 46])):
+            for status in ("busy", "idle", "asleep", "question"):
+                with self.subTest(kind=kind, status=status):
+                    self.setUp()
+                    self.icons[kind] = f"angelia_{kind}_1.png"
+                    address = f"{kind}:abc"
+                    self.d.live = {address: ("Mnemos", "no process" if status == "asleep" else "wakes on message")}
+                    self.r.status = lambda: {} if status == "asleep" else {"abc": status, address: status}
+                    if status == "question":
+                        self.d.incoming.put(msg("m1", sender=address))
+                    self.open_app()
+                    for _ in range(2):  # the list, then its page
+                        for _ in range(15):
+                            self.lua.run("screen_texts()")
+                            drawing = self.lua.value("drawing")
+                            self.assertIn(color, [d[5] for d in drawing if d[0] == "rect" and len(d) == 6])
+                            self.assertLessEqual(self.lua.value("sprites"), 360)
+                        self.lua.run('press("ENTER")')
 
     def test_app_shows_the_end_of_a_long_question(self):
         self.icons["claude"] = "angelia_claude_1.png"
