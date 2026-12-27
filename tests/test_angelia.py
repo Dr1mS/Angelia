@@ -413,19 +413,43 @@ class Setup(unittest.TestCase):
             f.write(text)
         return path
 
+    def game(self, name):
+        """A folder with VISE in it."""
+        return os.path.dirname(os.path.dirname(self.file(name, "plugins", "vise-luau.asi")))
+
+    def find(self, chosen=None, typed=None):
+        """find_game with its memory in the test's folder. `typed`: what the player answers."""
+        console = mock.Mock(**{"isatty.return_value": typed is not None})
+        with mock.patch.dict(os.environ, APPDATA=self.d), mock.patch.object(sys, "stdin", console), \
+                mock.patch("builtins.input", side_effect=[typed]), mock.patch("builtins.print"):
+            return relay.find_game(chosen, os.path.join(self.d, "memory.txt"))
+
     def test_game_found_through_the_launcher(self):
-        self.file("game", "plugins", "vise-luau.asi")
-        exe = self.file("game", "tequila.exe")
-        self.file("app.tequila.launcher", "launcher-config.json", text=json.dumps({"paths": {"larpExe": exe}}))
-        with mock.patch.dict(os.environ, APPDATA=self.d):
-            self.assertEqual(relay.find_game(None), os.path.dirname(exe))
+        game = self.game("game")
+        self.file("app.tequila.launcher", "launcher-config.json",
+                  text=json.dumps({"paths": {"larpExe": os.path.join(game, "tequila.exe")}}))
+        self.assertEqual(self.find(), game)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "memory.txt")))
 
     def test_game_or_vise_missing(self):
-        with mock.patch.dict(os.environ, APPDATA=self.d):
-            with self.assertRaisesRegex(SystemExit, "Game not found"):
-                relay.find_game(None)
+        with self.assertRaisesRegex(SystemExit, "Game not found"):
+            self.find()
         with self.assertRaisesRegex(SystemExit, "VISE is not installed"):
-            relay.find_game(self.d)
+            self.find(self.d)
+        with self.assertRaisesRegex(SystemExit, "VISE is not installed"):
+            self.find(typed="")
+        self.assertFalse(os.path.exists(os.path.join(self.d, "memory.txt")))
+
+    def test_game_folder_given_once(self):
+        first, second = self.game("Mon jeu é"), self.game("other")
+        self.assertEqual(self.find(first), first)
+        self.assertEqual(self.find(), first)
+        self.assertEqual(self.find(second), second)
+        self.assertEqual(self.find(), second)
+        # Gone since: ask again. A folder dropped on a console comes between quotes.
+        os.remove(os.path.join(second, "plugins", "vise-luau.asi"))
+        self.assertEqual(self.find(typed=f'"{first}" '), first)
+        self.assertEqual(self.find(), first)
 
     def test_diaulos_installed_or_as_a_plugin(self):
         env = {"AGENT_BRIDGE_HOME": os.path.join(self.d, "bridge"), "CLAUDE_CONFIG_DIR": os.path.join(self.d, "claude")}

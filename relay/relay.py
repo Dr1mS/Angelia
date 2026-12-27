@@ -589,19 +589,43 @@ def find_diaulos(chosen):
     return max(found, key=os.path.getmtime)
 
 
-def find_game(chosen):
-    """The folder where VISE is installed: the one given, or else Tequila Launcher's."""
+def has_vise(folder):
+    return os.path.isfile(os.path.join(folder, "plugins", "vise-luau.asi"))
+
+
+def find_game(chosen, memory):
+    """The folder where VISE is installed: the one given, the last one given, or Tequila Launcher's.
+
+    A folder the player gives is kept in the file `memory`, for the next starts.
+    """
+    given = chosen
     folder = chosen
+    if not folder:
+        try:
+            with open(memory, encoding="utf-8-sig") as f:
+                folder = f.read().strip()
+        except OSError:
+            pass
+        if folder and not has_vise(folder):
+            folder = None  # moved or removed since
     if not folder:
         settings = os.path.join(os.environ.get("APPDATA", ""), "app.tequila.launcher", "launcher-config.json")
         try:
             with open(settings, encoding="utf-8-sig") as f:
                 folder = os.path.dirname(json.load(f)["paths"]["larpExe"])
         except (OSError, ValueError, KeyError, TypeError):
-            sys.exit("Game not found. Give the folder where VISE is installed: python relay.py \"C:/.../folder\"")
-    if not os.path.isfile(os.path.join(folder, "plugins", "vise-luau.asi")):
+            if not sys.stdin or not sys.stdin.isatty():
+                sys.exit("Game not found. Give the folder where VISE is installed: python relay.py \"C:/.../folder\"")
+            print("Game not found. Drag the folder where VISE is installed into this window, then press Enter:",
+                  flush=True)
+            folder = given = input("> ").strip().strip('"')
+    if not has_vise(folder):
         sys.exit(f"VISE is not installed in {folder}. Install it with the game closed: "
                  "https://github.com/letilav0/VISE#install-30-seconds")
+    if given:
+        folder = os.path.abspath(folder)
+        with open(memory, "w", encoding="utf-8") as f:
+            f.write(folder)
     return folder
 
 
@@ -651,7 +675,8 @@ def main():
         stream.reconfigure(encoding="utf-8", errors="replace")
     here = os.path.dirname(os.path.abspath(__file__))
     options = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    options.add_argument("folder", nargs="?", help="where VISE is installed (default: Tequila Launcher's folder)")
+    options.add_argument("folder", nargs="?",
+                         help="where VISE is installed, kept for the next starts (default: Tequila Launcher's)")
     options.add_argument("--diaulos", help="the bridge.py of Diaulos (found by default)")
     options.add_argument("--state", default=os.path.join(here, "state.json"), help="where to keep unfinished work")
     options.add_argument("--name", action="append", default=[], type=chosen_name, metavar="ADDRESS=NAME",
@@ -660,7 +685,8 @@ def main():
                          help="start with no conversation: forgets the texts of the agents, not the game's own")
     args = options.parse_args()
 
-    scripts = os.path.join(find_game(args.folder), "scripts")
+    memory = os.path.join(os.path.dirname(os.path.abspath(args.state)), "game-folder.txt")
+    scripts = os.path.join(find_game(args.folder, memory), "scripts")
     diaulos = Diaulos(find_diaulos(args.diaulos))
     icons = install_mod(os.path.join(here, "..", "game"), scripts)
     relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows()), args.state, dict(args.name))

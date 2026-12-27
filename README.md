@@ -35,37 +35,80 @@ pictures of the other agents are characters drawn for this mod, not their logos.
 
 ## Install
 
-You need Windows, Python 3.8 or later, and GTA 6 offline with a launcher VISE knows.
+You need Windows, Claude Code 2.1.234 or later, and GTA 6 offline with a launcher VISE knows.
 
-1. **Diaulos** links Claude Code to other programs. In Claude Code 2.1.275 or later:
+### Let Claude Code do it
+
+Close the game, then paste this into Claude Code. It looks at what you already have, shows
+you its plan, and waits for your OK before it changes anything.
+
+```text
+Install Angelia for me: the mod that lets you text me on the in-game phone of GTA 6.
+Its page is https://github.com/Dr1mS/Angelia. Read its README first.
+
+Rules:
+- Start by looking only. Then tell me what is missing, what you will download and from
+  which page, and which files you will add or replace. Wait for my OK.
+- Download only from the GitHub pages named here, and Python from python.org.
+- The game and its launcher must be closed. Check it, and ask me to close them: never
+  close them yourself.
+- Before you replace or change a file, copy it to a backup folder and tell me where it is.
+- Leave the game's own files, my saves and my antivirus alone, and do not use
+  administrator rights.
+- If a step fails, or does not match what you see, stop and tell me.
+
+Steps:
+1. Check that Python 3.8 or later is installed.
+2. Find the folder of the program that runs the game (tequila.exe, vodka.exe, larp.exe...).
+   The table in the README of https://github.com/letilav0/VISE says where it is for each
+   launcher. Show me the folder and let me confirm it, even if you find only one. If my
+   launcher is Coroq or Kelvaroq, stop there: Angelia has not been tried with them.
+3. VISE: if that folder has plugins\vise-luau.asi, keep it as it is, without updating it.
+   If not, take VISE-Runner-Bundle-1.1.0-windows-x64.zip from
+   https://github.com/letilav0/VISE/releases/tag/v1.1.0, check it against SHA256SUMS.txt
+   there, extract it to a new folder and run from it:
+   .\Install-VISE.cmd /install "<the folder of step 2>" --no-trainer
+   Then check that vise.ini says enable_luau_watch = true.
+4. Diaulos: if %USERPROFILE%\.agent-bridge\bridge.py exists, or "claude plugin list" shows
+   diaulos, keep it as it is. If not, run:
+   claude plugin marketplace add Dr1mS/Diaulos
+   claude plugin install diaulos@diaulos
+5. Angelia: ask me where to put it, then extract there the source code (zip) of
+   https://github.com/Dr1mS/Angelia/releases/latest
+6. If I do not use Tequila Launcher, write the folder of step 2 in relay\game-folder.txt,
+   next to relay.py, on one line.
+7. Tell me what you did and where the backups are. Then tell me how to play with it: the
+   "Use" part of Angelia's README, starting with a new Claude Code session.
+```
+
+### By hand
+
+1. **Python** 3.8 or later, from [python.org](https://www.python.org/downloads/).
+2. **Diaulos** links Claude Code to other programs. In Claude Code 2.1.275 or later:
    `/plugin install diaulos --marketplace Dr1mS/Diaulos`.
    [Other ways to install it](https://github.com/Dr1mS/Diaulos#installation).
-2. **VISE** loads the mods. With the game closed, follow
+3. **VISE** loads the mods. With the game closed, follow
    [its install steps](https://github.com/letilav0/VISE#install-30-seconds).
-3. **The relay.** Start it from this folder and leave it open:
-
-   ```powershell
-   python relay/relay.py
-   ```
-
-   It finds the game in the settings of Tequila Launcher and copies the mod there. With
-   another launcher, add the folder where VISE is installed:
-   `python relay/relay.py "C:/path/to/the/folder"`.
+4. **Angelia**: extract the source code (zip) of the
+   [latest release](https://github.com/Dr1mS/Angelia/releases/latest) where you like.
 
 ## Use
 
-1. Load a save. The relay prints "game linked".
-2. Tell a Claude Code session: "Ask me your questions through Diaulos at `ext:gta`, with the
-   choices numbered 1) 2) 3) at the end."
-3. When the text arrives, press Up while the notification is on screen: it opens the
+1. Double-click **`Start Angelia.cmd`** and leave its window open. It finds the game in the
+   settings of Tequila Launcher and copies the mod there. With another launcher, it asks once
+   for the folder where VISE is installed. In a terminal: `python relay/relay.py`.
+2. Start the game and load a save. The window says "game linked".
+3. Tell a Claude Code session: "Ask me your questions through Diaulos at `ext:gta`: the
+   question with its question mark, then the choices numbered 1) 2) 3), one per line."
+4. When the text arrives, press Up while the notification is on screen: it opens the
    conversation. The contact is called "Claude", or "Claude · folder" when several sessions
    write to you. To choose the name yourself, start the relay with
    `--name "claude:my_session=Boss"`.
-4. Pick a reply. **Something else...** opens a small window over the game, where you type:
+5. Pick a reply. **Something else...** opens a small window over the game, where you type:
    Enter sends, Esc cancels. The window takes the keyboard, so the game and its overlays
    should not react to what you type. With a controller, an on-screen keyboard opens instead:
    D-pad and A type, X deletes, Y sends, B cancels.
-5. Open **Angelia** on the phone's home screen to see every session Diaulos can reach, and
+6. Open **Angelia** on the phone's home screen to see every session Diaulos can reach, and
    whether it is working, ready or waiting for your answer. Up and Down move, Enter opens,
    Backspace goes back (D-pad, A and B on a controller). **Write a message...** starts a
    conversation from the game.
