@@ -143,7 +143,8 @@ when the turn is over, and sleeps when the session is closed.
 
 They live in the app. To keep an eye on them while you play, open **Settings** at the bottom
 of the app and set **Pets on the screen** to "At work" or "Always". Up to three show at once.
-They leave while the phone is out and during cutscenes.
+They leave while the phone is out and during cutscenes. **Their place** picks a corner, and
+**Move them...** lets you put them anywhere with the arrows (D-pad on a controller).
 
 On the screen, a pet comes without a text. For its name and what it is doing, set **Show what
 agents do** to "Everywhere", or to "Off" to hide it in the app too. It only shows the name of

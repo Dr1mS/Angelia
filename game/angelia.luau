@@ -174,8 +174,8 @@ end
 -- What the player chose in the app. The first value is the one of a new installation.
 local CHOICES = {
     { key = "pets", label = "Pets on the screen", { "off", "Off" }, { "work", "At work" }, { "all", "Always" } },
-    { key = "place", label = "Their place", { "right", "Right" }, { "bottom right", "Bottom right" },
-        { "bottom left", "Bottom left" }, { "left", "Left" }, { "top left", "Top left" }, { "top right", "Top right" } },
+    { key = "place", label = "Their place", { "bottom right", "Bottom right" }, { "bottom left", "Bottom left" },
+        { "top left", "Top left" }, { "top right", "Top right" }, { "own", "Your own" } },
     { key = "size", label = "Their size", { 1, "Medium" }, { 1.4, "Large" }, { 0.7, "Small" } },
     { key = "doing", label = "Show what agents do", { "app", "In the app" }, { "all", "Everywhere" }, { "off", "Off" } },
     { key = "quiet", label = "Quiet in missions", { true, "On" }, { false, "Off" } },
@@ -194,6 +194,11 @@ kept_settings = type(kept_settings) == "table" and kept_settings or {}
 for _, choice in ipairs(CHOICES) do
     settings[choice.key] = kept_settings[choice.key]
     settings[choice.key] = choice[chosen_value(choice)][1]
+end
+-- Where the player put the pets, as parts of the screen: the feet of the one nearest to the side.
+for axis, usual in pairs({ x = 0.96, y = 0.97 }) do
+    local kept = kept_settings[axis]
+    settings[axis] = type(kept) == "number" and kept >= 0 and kept <= 1 and kept or usual
 end
 
 local function publish()
@@ -701,7 +706,7 @@ local function start_over()
         contact.handle:remove()
     end
     contacts, results, answers, asking, banners = {}, {}, {}, {}, {}
-    app.agent, app.settings, app.selected = nil, false, 1
+    app.agent, app.settings, app.placing, app.selected = nil, false, false, 1
 end
 
 local function read_inbox()
@@ -764,6 +769,11 @@ local function app_rows()
             table.insert(rows, { choice.label, function()
                 change_setting(choice)
             end, choice[chosen_value(choice)][2] })
+            if choice.key == "place" then
+                table.insert(rows, { "Move them...", function()
+                    app.placing = true
+                end, "" })
+            end
         end
         return rows
     end
@@ -918,6 +928,7 @@ end
 
 local function set_app(open)
     app.open, app.agent, app.settings, app.selected, app.wait = open, nil, false, 1, 0.25
+    app.placing = false
     app.off_glass, app.leaving = 0, open and 0 or LEAVING_SECONDS
     if not open then
         leave_glass()
@@ -937,6 +948,31 @@ local function pressed(key, button)
         return true
     end
     return false
+end
+
+-- The arrows move the pets on the screen, as long as they are held.
+local PLACES = { ["bottom right"] = { 0.96, 0.97 }, ["bottom left"] = { 0.04, 0.97 },
+    ["top left"] = { 0.04, 0.12 }, ["top right"] = { 0.96, 0.12 } }
+local function place_of_pets()
+    local place = PLACES[settings.place] or { settings.x, settings.y }
+    return place[1], place[2]
+end
+
+local function move_pets(dt, press)
+    local function held(key, button)
+        return (vise.input.is_down(key) or vise.input.pad_is_down(button)) and dt * 0.3 or 0
+    end
+    local dx = held("RIGHT", "DPAD_RIGHT") - held("LEFT", "DPAD_LEFT")
+    local dy = held("DOWN", "DPAD_DOWN") - held("UP", "DPAD_UP")
+    if dx ~= 0 or dy ~= 0 then
+        local x, y = place_of_pets()
+        settings.place = "own"
+        settings.x, settings.y = math.clamp(x + dx * 0.6, 0, 1), math.clamp(y + dy, 0, 1)
+    end
+    if pressed("ENTER", "A") or pressed("BACKSPACE", "B") or press == "accept" or press == "back" then
+        app.placing, app.wait = false, 0.2
+        vise.storage.set("settings", settings)
+    end
 end
 
 local function run_app(dt)
@@ -972,6 +1008,10 @@ local function run_app(dt)
     end
     if app.agent ~= nil and agent_of(app.agent) == nil then
         app.agent, app.selected = nil, 1 -- that session has closed
+    end
+    if app.placing then
+        move_pets(dt, press)
+        return
     end
     local rows = app_rows()
     app.selected = math.max(math.min(app.selected, #rows), 1)
@@ -1328,6 +1368,10 @@ local function draw_settings(x, top, w, u)
         put(row[3], x + w - 12 * u, y + 10 * u, 14 * u, ACCENT, { align = "right" })
         y = y + 46 * u
     end
+    if app.placing then
+        put("The arrows move the pets", x + w / 2, y + 14 * u, 15 * u, WHITE, { align = "center" })
+        put((app.pad and "A" or "Enter") .. ": leave them there", x + w / 2, y + 36 * u, 13 * u, GREY, { align = "center" })
+    end
 end
 
 -- How many of the last lines of a text there is room for, in height and in sprites.
@@ -1412,18 +1456,18 @@ local function paint_app(x, y, w, h)
     put(app.pad and "B: back" or "Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
 end
 
--- The pets outside of the phone, one above the other. The player is told of a question by the
+-- The pets outside of the phone, side by side. The player is told of a question by the
 -- phone: during a mission, the pet does not wave either.
 local PETS_ON_SCREEN = 3
 local function pets_on_screen()
-    local shown = {}
-    if settings.pets == "off" or app.open or player.scene or vise.gameui.phone.is_open() then
+    local shown, moved = {}, app.open and app.placing
+    if not moved and (settings.pets == "off" or app.open or player.scene or vise.gameui.phone.is_open()) then
         return shown
     end
     for _, agent in ipairs(agents) do
         local status = status_of(agent)
         local wanted = status == STATUS.busy or cheering(agent) or status == STATUS.question and not player.busy
-            or settings.pets == "all" and status == STATUS.idle
+            or settings.pets == "all" and status == STATUS.idle or moved
         if wanted and #shown < PETS_ON_SCREEN and PETS[kind_of(agent)] ~= nil then
             table.insert(shown, agent)
         end
@@ -1433,28 +1477,29 @@ end
 
 local function draw_pets_on_screen()
     local shown, s, words = pets_on_screen(), settings.size, settings.doing == "all"
-    local w, h, step = UI.draw.width(), UI.draw.height(), (words and 128 or 84) * s
-    local side = 30 + (words and 110 or 40) * s
-    local x = string.find(settings.place, "left") and side or w - side
-    local y = (h - #shown * step) / 2
-    if string.find(settings.place, "top") then
-        y = 40
-    elseif string.find(settings.place, "bottom") then
-        y = h - 40 - #shown * step
+    if #shown == 0 then
+        return
     end
+    local w, h, step = UI.draw.width(), UI.draw.height(), (words and 215 or 84) * s
+    local x, y = place_of_pets()
+    if x > 0.5 then
+        step = -step -- from the side of the screen to its middle
+    end
+    x = math.clamp(x * w, math.abs(step) / 2, w - math.abs(step) / 2)
+    y = math.clamp(y * h, 75 * s, h - 6)
     for _, agent in ipairs(shown) do
         local pet, name = PETS[kind_of(agent)], agent.contact.name
         local letters = words and #name + #(doing_of(agent) or "") or 0
         if UI.draw.count() + #pet.body + #pet.legs + 14 + letters > UI.draw.GAME.max_per_frame then
             return -- no room left in this frame
         end
-        y = y + step
         if words then
-            draw_pet(agent, x, y - 26 * s, 4 * s, { size = 13 * s, width = 200 * s })
+            draw_pet(agent, x, y - 26 * s, 4 * s, { size = 13 * s, width = 190 * s })
             draw_tag({ name }, x, y, 12 * s, pet.color)
         else
             draw_pet(agent, x, y, 4 * s)
         end
+        x = x + step
     end
 end
 

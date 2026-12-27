@@ -690,9 +690,9 @@ class RoundTrip(unittest.TestCase):
         return texts
 
     def test_settings_are_kept(self):
-        texts = self.setting(5)
+        texts = self.setting(6)
         self.assertEqual(texts[:3], ["Settings", "Pets on the screen", "Off"])
-        self.assertEqual(texts[9:11], ["Quiet in missions", "Off"])
+        self.assertEqual(texts[11:13], ["Quiet in missions", "Off"])
         self.assertEqual(self.lua.value("store.settings.quiet"), False)
         self.lua.run("game = { mission = true }")
         self.rounds()
@@ -725,7 +725,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(self.lua.value("screen_texts()"), [])  # the pet alone
         self.assertGreaterEqual(self.lua.value("sprites"), 9)  # body, legs, arms and eyes
         self.lua.run("home.open = true")
-        self.assertIn("Everywhere", self.setting(4))
+        self.assertIn("Everywhere", self.setting(5))
         self.lua.run("home.open = false")
         self.assertEqual(self.lua.value("screen_texts()"), ["Edit · relay.py", "Claude · Mnemos"])
         self.doing["code_dd"] = "Bash · Run the tests"  # followed with the app closed
@@ -743,6 +743,31 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(self.lua.value("screen_texts()"), [])
         self.assertFalse(self.draws())
 
+    def test_pets_are_moved_with_the_arrows(self):
+        self.icons["claude"] = "angelia_claude_1.png"
+
+        def feet():
+            self.lua.run("screen_texts()")  # the pet is drawn first, on the screen and not on the phone
+            return self.lua.value("{ drawing[1][2], drawing[1][3] }")
+        self.setting(1)
+        self.lua.run("home.open = false")
+        x, y = feet()
+        self.assertTrue(x > 1700 and y > 900)
+        self.lua.run("home.open = true")
+        self.open_app()
+        self.lua.run('press("UP") press("ENTER") press("DOWN") press("DOWN") press("ENTER") tick(0.3)')
+        self.assertIn("The arrows move the pets", self.lua.value("screen_texts()"))
+        self.lua.run("down = { LEFT = true, UP = true } for _ = 1, 10 do tick(0.1) end down = {}")
+        moved = feet()
+        self.assertTrue(moved[0] < x - 200 and moved[1] < y - 200, moved)
+        self.lua.run('press("ENTER")')
+        self.assertIn("Your own", self.lua.value("screen_texts()"))
+        self.lua.run('press("BACKSPACE") press("BACKSPACE") home.open = false')
+        self.assertAlmostEqual(feet()[0], moved[0], delta=5)
+        self.assertAlmostEqual(self.lua.value("store.settings.x"), 0.78, delta=0.02)
+        self.lua.run("home.open = true down = { LEFT = true } tick(1) down = {}")  # only while it is asked for
+        self.assertAlmostEqual(self.lua.value("store.settings.x"), 0.78, delta=0.02)
+
     def test_work_is_not_followed_without_app_nor_pets(self):
         self.rounds()
         self.doing["code_dd"] = "Edit · relay.py"
@@ -757,7 +782,7 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('press("ENTER")')
         self.assertIn("Edit · relay.py", self.lua.value("screen_texts()"))
         self.lua.run('press("BACKSPACE") press("BACKSPACE")')
-        self.setting(4, times=2)
+        self.setting(5, times=2)
         self.open_app()
         self.assertNotIn("Edit · relay.py", self.lua.value("screen_texts()"))
 
