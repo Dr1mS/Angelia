@@ -16,6 +16,7 @@ Python 3.8 or later, standard library only.
 """
 import argparse
 import ctypes
+import filecmp
 import glob
 import hashlib
 import json
@@ -718,6 +719,18 @@ def install_file(source, target):
     return True
 
 
+def wait_for_app_closed(scripts, seconds=30):
+    """The Angelia app may no longer open when the mod changes under it.
+
+    Not for long: a game closed with the app open still says that it is open.
+    """
+    game, end = Game(scripts, {}), time.monotonic() + seconds
+    if game.read().get("app") is True:
+        print("new version of the mod: close the Angelia app on the phone", flush=True)
+    while game.read().get("app") is True and time.monotonic() < end:
+        time.sleep(0.25)
+
+
 def install_mod(source, scripts):
     """Copy the mod into the game. Returns {kind of agent: icon file there}.
 
@@ -733,7 +746,10 @@ def install_mod(source, scripts):
     for old in glob.glob(os.path.join(glob.escape(scripts), "angelia*.png")):
         if os.path.basename(old) not in icons.values():
             os.remove(old)
-    if install_file(os.path.join(source, "angelia.luau"), os.path.join(scripts, "angelia.luau")):
+    mod, installed = os.path.join(source, "angelia.luau"), os.path.join(scripts, "angelia.luau")
+    if os.path.isfile(installed) and not filecmp.cmp(mod, installed, shallow=False):
+        wait_for_app_closed(scripts)
+    if install_file(mod, installed):
         print(f"mod copied to {scripts}", flush=True)
     return icons
 

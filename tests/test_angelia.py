@@ -506,6 +506,23 @@ class Setup(unittest.TestCase):
         with open(os.path.join(scripts, "angelia.luau"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "b")
 
+    def test_mod_not_changed_while_its_app_is_open(self):
+        scripts = os.path.join(self.d, "scripts")
+        mod = os.path.dirname(self.file("game", "angelia.luau", text="a"))
+        relay.install_mod(mod, scripts)
+        self.file("scripts", ".data", "angelia.json", text='{"state": {"app": true}}')
+        self.file("game", "angelia.luau", text="b")
+
+        def closes(_):
+            with open(os.path.join(scripts, "angelia.luau"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "a")
+            self.file("scripts", ".data", "angelia.json", text='{"state": {"app": false}}')
+        with mock.patch.object(relay.time, "sleep", side_effect=closes) as sleep:
+            relay.install_mod(mod, scripts)
+        self.assertEqual(sleep.call_count, 1)
+        with open(os.path.join(scripts, "angelia.luau"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "b")
+
 
 @unittest.skipUnless(os.path.isfile(LUA), "no Lua 5.4 library")
 class Journals(unittest.TestCase):
