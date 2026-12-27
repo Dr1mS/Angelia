@@ -74,6 +74,10 @@ Antigravity, `vibe.png`, and `default.png` for the others and the app. Replace t
 `ext.png` for your scripts (256 px, with transparent corners: the phone does not round them),
 then restart the relay.
 
+To start over with empty conversations, before recording a video for example, stop the relay
+and start it with `python relay/relay.py --clear`. Only the agents' texts go: the game's own
+messages and your save are not touched.
+
 ## Limits
 
 - 7 choices per question plus the open reply, 63 bytes per choice, 6 texts of 240 bytes per

@@ -375,11 +375,17 @@ class Relay:
         self.background, self.status = in_background, claude_status
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
-        self.state = {"messages": [], "replies": [], "taken": [], "writers": []}
+        # "cleared": how many times the player started over, so that the game does too.
+        self.state = {"messages": [], "replies": [], "taken": [], "writers": [], "cleared": 0}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.state.update(json.load(f))
         self.changed = True
+
+    def clear(self):
+        """Start over: no conversation left, here or in the game, and nothing waiting."""
+        self.state = {"messages": [], "replies": [], "taken": [], "writers": [], "cleared": self.state["cleared"] + 1}
+        self.save()
 
     def save(self):
         self.state["writers"] = self.writers()
@@ -399,7 +405,7 @@ class Relay:
         names = contact_names(self.senders, self.chosen)
         return {"messages": [for_game(m, names[m["from"]], self.game.icon(m["from"]))[0] for m in messages],
                 "agents": [{"contact": agent["contact"], "status": agent["status"]} for agent in self.agents],
-                "typed": self.typed, "taken": self.state["taken"]}
+                "typed": self.typed, "taken": self.state["taken"], "cleared": self.state["cleared"]}
 
     def look(self):
         """Keep the app's list of agents: often while it is open, now and then otherwise."""
@@ -650,12 +656,17 @@ def main():
     options.add_argument("--state", default=os.path.join(here, "state.json"), help="where to keep unfinished work")
     options.add_argument("--name", action="append", default=[], type=chosen_name, metavar="ADDRESS=NAME",
                          help="the contact name of a session (can be repeated)")
+    options.add_argument("--clear", action="store_true",
+                         help="start with no conversation: forgets the texts of the agents, not the game's own")
     args = options.parse_args()
 
     scripts = os.path.join(find_game(args.folder), "scripts")
     diaulos = Diaulos(find_diaulos(args.diaulos))
     icons = install_mod(os.path.join(here, "..", "game"), scripts)
     relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows()), args.state, dict(args.name))
+    if args.clear:
+        relay.clear()
+        print("conversations cleared", flush=True)
     diaulos.listen()
     print(f"Relay ready. Agents write to {ADDRESS}.", flush=True)
     linked, last = None, time.monotonic()

@@ -146,6 +146,7 @@ local ui_seconds = 0 -- how long the kit still runs after its keyboard closed
 local icons = {} -- picture file -> its key, or false when the game refuses it
 local icon_tries = {} -- picture file -> how many times it was asked for
 local agents = {} -- what the app lists: { contact = { id, name, subtitle, icon }, status }
+local cleared = 0 -- how many times the relay asked to start over
 local app = { open = false, selected = 1, wait = 0, leaving = 0 } -- the app: tile, agent = the contact id shown, or nil
 
 -- An answer the relay has not read yet survives a restart of the game.
@@ -154,6 +155,10 @@ if type(saved) == "table" and type(saved.answers) == "table" then
     for id, answer in pairs(saved.answers) do
         answers[id] = answer
     end
+end
+
+if type(saved) == "table" and type(saved.cleared) == "number" then
+    cleared = saved.cleared
 end
 
 -- What was announced before a reload of this file, or a restart of the game, comes back silently.
@@ -165,7 +170,8 @@ if type(saved) == "table" and type(saved.results) == "table" then
 end
 
 local function publish()
-    vise.storage.set("state", { inbox = inbox_seen, results = results, answers = answers, asking = asking, app = app.open })
+    vise.storage.set("state", { inbox = inbox_seen, results = results, answers = answers, asking = asking, app = app.open,
+        cleared = cleared })
 end
 
 ---------------------------------------------------------------- icon
@@ -548,6 +554,18 @@ end
 
 -- inbox = { number, keys, window, messages, agents, app_icon,
 --           typed = { [key] = { request, text } }, taken = { keys of answers the relay has } }
+-- Only our own conversations: the game's texts and those of other mods stay.
+local function start_over()
+    for _, contact in pairs(contacts) do
+        if type(contact.handle.native_id) == "number" then
+            native("VISE::_SMS_CLEAR_THREAD", "u32->b", contact.handle.native_id)
+        end
+        contact.handle:remove()
+    end
+    contacts, results, answers, asking, banners = {}, {}, {}, {}, {}
+    app.agent, app.selected = nil, 1
+end
+
 local function read_inbox()
     if not vise.exports.has("angelia.inbox") then
         return
@@ -558,6 +576,10 @@ local function read_inbox()
         return
     end
     inbox_seen = inbox.number
+    if inbox.cleared ~= nil and inbox.cleared ~= cleared then
+        cleared = inbox.cleared
+        start_over()
+    end
     keys = inbox.keys
     has_window = inbox.window
     agents = inbox.agents

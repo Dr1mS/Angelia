@@ -44,6 +44,11 @@ natives = {
     ["UIEVENTS::EVENTS_UI_IS_PENDING"] = function() return #queue > 0 end,
     ["UIEVENTS::EVENTS_UI_PEEK_MESSAGE"] = function(channel, event) event[8] = queue[1] return true end,
     ["UIEVENTS::EVENTS_UI_POP_MESSAGE"] = function() table.remove(queue, 1) end,
+    ["VISE::_SMS_CLEAR_THREAD"] = function(id)
+        assert(id ~= 0, "0 clears the conversations of every mod")
+        table.insert(phone.cleared, id)
+        return true
+    end,
     ["PLAYER::PLAYER_PED_ID"] = function() return "ped" end,
     ["MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED"] = function() return 99 end,
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND"] = function() return glass.hand end,
@@ -108,7 +113,7 @@ vise = { log = function() end,
         if not provided[name] then error("no script provides '" .. name .. "'") end
         return provided[name](...)
     end } }
-phone = { contacts = {}, banners = {}, refuse = false }
+phone = { contacts = {}, banners = {}, cleared = {}, refuse = false }
 UI = { ticks = 0, tick = function() UI.ticks = UI.ticks + 1 end, text = function(text) table.insert(drawn, text) end }
 UI.hud = function(f) hud = f end
 UI.draw = { GAME = { max_per_frame = 360 }, state = { screen_w = 2560, screen_h = 1440 },
@@ -164,6 +169,14 @@ function require(name)
             table.insert(self.sent, said)
             table.insert(self.thread, { from = "player", text = said })
             self.spec.on_reply(text, self, {})
+            return true
+        end
+        c.native_id = 7000 + #phone.contacts
+        function c:remove()
+            phone.contacts[spec.id] = nil
+            for i, other in ipairs(phone.contacts) do
+                if other == self then table.remove(phone.contacts, i) break end
+            end
             return true
         end
         function c:get_thread() return self.thread end
@@ -510,7 +523,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(to, "claude:code-dd")
         self.assertIn("m1", body)
         self.assertTrue(body.endswith("2) The docs"))
-        self.assertEqual(self.r.state, {"messages": [], "replies": [], "taken": [], "writers": ["claude:code-dd"]})
+        self.assertEqual(self.r.state, {"messages": [], "replies": [], "taken": [], "writers": ["claude:code-dd"], "cleared": 0})
 
     def test_open_reply(self):
         self.d.incoming.put(msg("m1"))
@@ -713,6 +726,23 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('press("BACKSPACE")')
         self.assertFalse(self.lua.value("home.overlay"))
         self.assertEqual(self.lua.value("screen_texts()"), [])
+
+    def test_start_over_with_empty_conversations(self):
+        self.d.incoming.put(msg("m1"))
+        self.d.incoming.put(msg("m2", sender="codex:330632d37698"))
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), 2)
+        self.r = self.relay()
+        self.r.clear()
+        self.rounds()
+        self.assertEqual(self.lua.value("{ #phone.contacts, #phone.cleared }"), [0, 2])
+        self.assertEqual((self.r.state["messages"], self.r.writers()), ([], []))
+        self.d.incoming.put(msg("m3"))
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts[1].thread"), 1)
+        self.r = self.relay()  # started again without clearing: nothing more is lost
+        self.rounds()
+        self.assertEqual(self.lua.value("{ #phone.contacts, #phone.cleared }"), [1, 2])
 
     def test_app_closes_with_the_phone(self):
         self.open_app()
