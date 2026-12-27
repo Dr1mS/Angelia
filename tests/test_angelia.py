@@ -1006,6 +1006,17 @@ class RoundTrip(unittest.TestCase):
         self.lua.run("screen_texts()")
         self.assertEqual([d[0] for d in self.lua.value("drawing")].count("image"), 6)
 
+    def test_app_shows_the_end_of_a_long_question(self):
+        self.icons["claude"] = "angelia_claude_1.png"
+        choices = "\n".join(f"{i}) A choice of a decent length, number {i}" for i in range(1, 8))
+        self.d.incoming.put(msg("m1", "word " * 45 + "the end?\n" + choices))
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        texts = self.lua.value("screen_texts()")
+        self.assertIn("the end?", " ".join(texts))
+        self.assertIn("...", texts)
+        self.assertLessEqual(self.lua.value("sprites"), 360)
+
     def test_app_writes_first(self):
         self.with_window()
         self.open_app()

@@ -1099,6 +1099,20 @@ local function draw_list(x, top, w, bottom, u)
     end
 end
 
+-- How many of the last lines of a text there is room for, in height and in sprites.
+local function lines_that_fit(lines, height, u)
+    local sprites = UI.draw.GAME.max_per_frame - LAST_SPRITES - UI.draw.count() - 7
+    local fit = 0
+    for i = #lines, 1, -1 do
+        sprites = sprites - #string.gsub(lines[i], "%s", "")
+        if sprites < 0 or (fit + 1) * 18 * u + 14 * u > height then
+            break
+        end
+        fit = fit + 1
+    end
+    return fit
+end
+
 local function draw_talk(agent, x, top, w, bottom, u)
     -- What can be picked, from the bottom.
     local rows, step = app_rows(), 38 * u
@@ -1129,11 +1143,15 @@ local function draw_talk(agent, x, top, w, bottom, u)
         local text, mine = talk[i].text, talk[i].from == "player"
         if not (mine and text == contact.open_reply) then
             local lines, wide = lines_of(text, 14 * u, w * 0.72), 0
-            local h = #lines * 18 * u + 14 * u
-            local letters = #string.gsub(text, "%s", "")
-            if y - h < talk_top or UI.draw.count() + letters + 7 > UI.draw.GAME.max_per_frame - LAST_SPRITES then
-                return
+            local fit = lines_that_fit(lines, y - talk_top, u)
+            if fit < #lines then
+                if y < talk_bottom or fit < 2 then
+                    return
+                end
+                lines = table.move(lines, #lines - fit + 1, #lines, 1, {}) -- the last text: its end, at least
+                lines[1] = "..."
             end
+            local h = #lines * 18 * u + 14 * u
             for _, line in ipairs(lines) do
                 wide = math.max(wide, UI.draw.measure(line, 14 * u))
             end
