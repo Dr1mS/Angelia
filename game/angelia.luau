@@ -361,9 +361,10 @@ local function closing_key_held()
     return vise.input.is_down("ESCAPE") or UI.input.held("accept") or UI.input.held("back") or UI.input.held("extra")
 end
 
+-- Runs the kit while something of ours needs it. False when it rests.
 local function run_keyboard(dt)
     if typing == nil and ui_seconds <= 0 and not app.open then
-        return
+        return false
     end
     ui_seconds = math.max(ui_seconds - dt, 0)
     UI.tick(dt)
@@ -376,6 +377,7 @@ local function run_keyboard(dt)
             take_presses() -- the conversation behind the keyboard
         end
     end
+    return true
 end
 
 -- The kit writes the keyboard's buttons at the bottom right of the screen, on top of the
@@ -1413,11 +1415,11 @@ end
 -- The pets outside of the phone, one above the other. The player is told of a question by the
 -- phone: during a mission, the pet does not wave either.
 local PETS_ON_SCREEN = 3
-local function draw_pets_on_screen()
-    if settings.pets == "off" or app.open or player.scene or vise.gameui.phone.is_open() then
-        return
-    end
+local function pets_on_screen()
     local shown = {}
+    if settings.pets == "off" or app.open or player.scene or vise.gameui.phone.is_open() then
+        return shown
+    end
     for _, agent in ipairs(agents) do
         local status = status_of(agent)
         local wanted = status == STATUS.busy or cheering(agent) or status == STATUS.question and not player.busy
@@ -1426,7 +1428,11 @@ local function draw_pets_on_screen()
             table.insert(shown, agent)
         end
     end
-    local s = settings.size
+    return shown
+end
+
+local function draw_pets_on_screen()
+    local shown, s = pets_on_screen(), settings.size
     local w, h, step = UI.draw.width(), UI.draw.height(), 128 * s
     local x = string.find(settings.place, "left") and 130 * s or w - 130 * s
     local y = (h - #shown * step) / 2
@@ -1469,7 +1475,12 @@ UI.hud(draw_app)
 
 local since_poll = 0
 vise.on_tick(function(dt)
-    run_keyboard(dt)
+    if not run_keyboard(dt) then
+        follow_pets(0)
+        if #pets_on_screen() > 0 then
+            UI.tick(dt) -- the kit draws them
+        end
+    end
     run_app(dt)
     since_poll = since_poll + dt
     if since_poll >= POLL_SECONDS then

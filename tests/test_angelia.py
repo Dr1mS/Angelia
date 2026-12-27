@@ -701,6 +701,12 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.assertEqual(self.lua.value("store.state.player"), "busy")
 
+    def draws(self):
+        """Whether the kit runs: outside of the app, nothing shows without it."""
+        before = self.lua.value("UI.ticks")
+        self.vise.tick()
+        return self.lua.value("UI.ticks") > before
+
     def test_pets_on_the_screen(self):
         state = {"code_dd": "busy"}
         self.icons["claude"] = "angelia_claude_1.png"
@@ -713,7 +719,9 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("At work", self.setting(1))
         self.assertTrue(self.lua.value("store.state.pets"))
         self.assertEqual(self.lua.value("screen_texts()"), [])  # not over the phone
+        self.assertFalse(self.draws())
         self.lua.run("home.open = false")
+        self.assertTrue(self.draws())
         self.assertEqual(self.lua.value("screen_texts()"), ["Edit · relay.py", "Claude · Mnemos"])
         self.doing["code_dd"] = "Bash · Run the tests"  # followed with the app closed
         self.rounds()
@@ -724,10 +732,11 @@ class RoundTrip(unittest.TestCase):
         self.lua.run("game = {}")
         state["code_dd"] = "idle"
         self.rounds()
-        self.lua.run("screen_texts()")
+        self.assertTrue(self.draws())
         self.assertEqual(self.lua.value("screen_texts()"), ["Task done!", "Claude · Mnemos"])
         self.lua.run("for _ = 1, 40 do screen_texts() end")
         self.assertEqual(self.lua.value("screen_texts()"), [])
+        self.assertFalse(self.draws())
 
     def test_work_is_not_followed_without_app_nor_pets(self):
         self.rounds()
