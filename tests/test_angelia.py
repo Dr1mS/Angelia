@@ -40,7 +40,20 @@ drawn = {}
 glass = { shown = 3, own = 3, live = {}, target = 0, hand = "phone" }
 game = {} -- what the player is doing
 queue = {} -- the phone's own presses, waiting for its screens
-buffer = { create = function() return {} end, readu32 = function(b, at) return b[at] end }
+buffer = { create = function() return {} end, readu32 = function(b, at) return b[at] end,
+    fromstring = function(text) return text end }
+math.clamp = math.clamp or function(n, low, high) return math.max(low, math.min(high, n)) end
+-- The phone's own copy of a conversation: past 16 texts, VISE shows them wrong.
+function self_last(c) return #c.thread > 0 and c.thread[#c.thread].id or 0 end
+function on_screen(c, text)
+    table.insert(c.screen, text)
+    assert(#c.screen <= 16, "conversation too long for the phone")
+end
+function by_native_id(id)
+    for _, c in ipairs(phone.contacts) do
+        if c.native_id == id then return c end
+    end
+end
 natives = {
     ["UIEVENTS::EVENTS_UI_IS_PENDING"] = function() return #queue > 0 end,
     ["UIEVENTS::EVENTS_UI_PEEK_MESSAGE"] = function(channel, event) event[8] = queue[1] return true end,
@@ -48,8 +61,13 @@ natives = {
     ["VISE::_SMS_CLEAR_THREAD"] = function(id)
         assert(id ~= 0, "0 clears the conversations of every mod")
         table.insert(phone.cleared, id)
+        by_native_id(id).screen, by_native_id(id).labels = {}, nil
         return true
     end,
+    ["VISE::_SMS_SEND"] = function(id, text, sent)
+        on_screen(by_native_id(id), (sent == 1 and "me: " or "") .. string.gsub(text, "%z", ""))
+    end,
+    ["VISE::_SMS_SET_REPLIES"] = function(id, labels) by_native_id(id).labels = labels end,
     ["PLAYER::PLAYER_PED_ID"] = function() return "ped" end,
     ["VISE::_IS_MISSION_ACTIVE"] = function() return game.mission == true end,
     ["ANIMSCENE::_IS_CUTSCENE_PLAYING"] = function() return game.scene == true end,
@@ -158,11 +176,17 @@ function require(name)
             phone.contacts[spec.id].spec = spec
             return phone.contacts[spec.id]
         end
-        local c = { spec = spec, texts = {}, replies = {}, sent = {}, thread = {}, banners = 0 }
+        local c = { spec = spec, texts = {}, replies = {}, sent = {}, thread = {}, screen = {}, banners = 0 }
+        local function log(from, text)
+            local last = self_last(c)
+            table.insert(c.thread, { id = last + 1, from = from, text = text })
+            if #c.thread > 48 then table.remove(c.thread, 1) end
+            on_screen(c, (from == "player" and "me: " or "") .. text)
+        end
         function c:send_text(text, opts)
             assert(#text <= 240, "text too long")
             table.insert(self.texts, text)
-            table.insert(self.thread, { from = spec.name, text = text })
+            log("contact", text)
             assert(opts.silent)
             if opts.replies then
                 assert(#opts.replies <= 8)
@@ -177,7 +201,7 @@ function require(name)
                 if r.id == text then said, self.replies = r.label, {} break end
             end
             table.insert(self.sent, said)
-            table.insert(self.thread, { from = "player", text = said })
+            log("player", said)
             self.spec.on_reply(text, self, {})
             return true
         end
@@ -602,6 +626,27 @@ class RoundTrip(unittest.TestCase):
         self.lua.run("phone.contacts[1].read = true game = {}")
         self.rounds(30)
         self.assertEqual(self.lua.value("phone.banners"), ["Not read"])
+
+    def test_long_conversation_starts_again_before_the_phone_is_full(self):
+        self.lua.run("home.open = false")
+        for i in range(60):
+            self.d.incoming.put(msg(f"m{i}", f"Text {i}"))
+            self.rounds(3)
+        screen = self.lua.value("phone.contacts[1].screen")
+        self.assertEqual(screen, [f"Text {i}" for i in range(60 - len(screen), 60)])
+        self.assertGreaterEqual(len(screen), 7)
+        self.assertLess(self.lua.value("#phone.cleared"), 8)
+
+    def test_question_stays_when_a_conversation_starts_again(self):
+        self.d.incoming.put(msg("q", "Ready?\n1) Yes\n2) No"))
+        for i in range(20):
+            self.d.incoming.put(msg(f"m{i}", f"Text {i}"))
+            self.rounds(3)
+        self.assertGreater(self.lua.value("#phone.cleared"), 0)
+        self.assertTrue(self.lua.value("phone.contacts[1].labels").startswith("1) Yes\n2) No\n"))
+        self.lua.run("pick(1, 1)")
+        self.rounds()
+        self.assertEqual(len(self.d.sent), 1)
 
     def test_urgent_text_during_a_mission(self):
         self.lua.run("game = { mission = true, scene = true }")

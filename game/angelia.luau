@@ -431,7 +431,42 @@ local function answer(message, value)
     vise.log("angelia: message " .. message.id .. " answered")
 end
 
+-- The phone holds 16 texts in a conversation. Past that, VISE shows the newest one in place of
+-- the others: before it is full, start the conversation again with its last texts.
+local PHONE_TEXTS = 16
+local KEPT_TEXTS = 6
+local ANSWER_TEXTS = 2 -- "Write a reply...", then what the player wrote
+local function make_room(contact, coming)
+    local talk = contact.handle:get_thread()
+    local id, total = contact.handle.native_id, #talk > 0 and talk[#talk].id or 0
+    if contact.question ~= nil then
+        coming = coming + ANSWER_TEXTS
+    end
+    -- Rather while the phone is away: a conversation on the screen would stop following.
+    local limit = vise.gameui.phone.is_open() and PHONE_TEXTS or PHONE_TEXTS - ANSWER_TEXTS
+    if type(id) ~= "number" or total - (contact.gone or 0) + coming <= limit then
+        return
+    end
+    if not native("VISE::_SMS_CLEAR_THREAD", "u32->b", id) then
+        return
+    end
+    local kept = math.clamp(PHONE_TEXTS - coming, 0, math.min(KEPT_TEXTS, #talk))
+    for i = #talk - kept + 1, #talk do
+        local sent = talk[i].from == "player" and 1 or 0
+        native("VISE::_SMS_SEND", "u32,buf,i32,u32->u32", id, buffer.fromstring(talk[i].text .. "\0"), sent, 0)
+    end
+    if contact.question ~= nil then
+        local labels = {}
+        for _, option in ipairs(reply_options(contact.question)) do
+            table.insert(labels, option.label)
+        end
+        native("VISE::_SMS_SET_REPLIES", "u32,buf->i32", id, buffer.fromstring(table.concat(labels, "\n") .. "\0"))
+    end
+    contact.gone = total - kept
+end
+
 local function finish_open_reply(contact, message, text)
+    make_room(contact, 1)
     if text == "" then
         -- The phone dropped the replies when one was picked: ask again.
         contact.handle:send_text(message.texts[#message.texts], { silent = true, replies = reply_options(message) })
@@ -542,6 +577,7 @@ local function show(message)
     if asks and contact.question ~= nil then
         return nil
     end
+    make_room(contact, #message.texts + (asks and ANSWER_TEXTS or 0))
     for i, text in ipairs(message.texts) do
         local opts = { silent = true } -- the banner has its own turn
         if asks and i == #message.texts then
@@ -571,6 +607,7 @@ local function send_first(agent, text)
     if contact == nil then
         return
     end
+    make_room(contact, 1)
     contact.handle:send_reply(text)
     local n = 1
     while answers[WRITE .. agent.contact.id .. ":" .. n] ~= nil do
