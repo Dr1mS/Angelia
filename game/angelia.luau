@@ -148,7 +148,7 @@ local icons = {} -- picture file -> its key, or false when the game refuses it
 local icon_tries = {} -- picture file -> how many times it was asked for
 local agents = {} -- what the app lists: { contact = { id, name, subtitle, icon }, status }
 local cleared = 0 -- how many times the relay asked to start over
-local player = { busy = false, scene = false, calm = 0 } -- busy: the banners wait
+local player = { busy = false, scene = false, idle = false, calm = 0 } -- busy: the banners wait
 local app = { open = false, selected = 1, wait = 0, leaving = 0 } -- the app: tile, agent = the contact id shown, or nil
 
 -- An answer the relay has not read yet survives a restart of the game.
@@ -280,6 +280,9 @@ end
 local function watch_player(seconds)
     local why = occupation()
     player.scene = why == "scene"
+    -- The game hides its own display when nobody plays and its camera wanders.
+    local ok, idle = native("CAMERA::IS_CINEMATIC_IDLE_CAM_RENDERING", "->b")
+    player.idle = ok and idle == true
     if not settings.quiet and not player.scene then
         why = nil
     end
@@ -1461,7 +1464,8 @@ end
 local PETS_ON_SCREEN = 3
 local function pets_on_screen()
     local shown, moved = {}, app.open and app.placing
-    if not moved and (settings.pets == "off" or app.open or player.scene or vise.gameui.phone.is_open()) then
+    if not moved and (settings.pets == "off" or app.open or player.scene or player.idle
+        or vise.gameui.phone.is_open()) then
         return shown
     end
     for _, agent in ipairs(agents) do

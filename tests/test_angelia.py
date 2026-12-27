@@ -71,6 +71,7 @@ natives = {
     ["PLAYER::PLAYER_PED_ID"] = function() return "ped" end,
     ["VISE::_IS_MISSION_ACTIVE"] = function() return game.mission == true end,
     ["ANIMSCENE::_IS_CUTSCENE_PLAYING"] = function() return game.scene == true end,
+    ["CAMERA::IS_CINEMATIC_IDLE_CAM_RENDERING"] = function() return game.idle == true end,
     ["PLAYER::GET_PLAYER_WANTED_LEVEL"] = function() return game.stars or 0 end,
     ["MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED"] = function() return 99 end,
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND"] = function() return glass.hand end,
@@ -731,6 +732,9 @@ class RoundTrip(unittest.TestCase):
         self.doing["code_dd"] = "Bash · Run the tests"  # followed with the app closed
         self.rounds()
         self.assertEqual(self.lua.value("screen_texts()")[0], "Bash · Run the tests")
+        self.lua.run("game = { idle = true }")
+        self.rounds()
+        self.assertFalse(self.draws())
         self.lua.run("game = { scene = true }")
         self.rounds()
         self.assertEqual(self.lua.value("screen_texts()"), [])
