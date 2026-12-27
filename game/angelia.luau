@@ -562,7 +562,9 @@ end
 -- The app is drawn in a picture of its own, that the game shows on the phone in the
 -- character's hand. Learned from VIPhoneApp and Snake, by grosskeks.
 local GLASS_W, GLASS_H, GLASS_FORMAT = 690, 1206, 28
+local GLASS_TICKS = 15 -- how long the way back is watched, before our picture is freed
 local glass -- while the phone shows the app: { id, phone, before = the picture it showed }
+local old_glass -- the last one, on its way out: the same, with ticks left
 local failed = {} -- native name -> true, to log it once
 
 -- Whether the call worked, and what it returned.
@@ -605,17 +607,49 @@ local function show_on(phone, id)
     native("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone, 0, id) -- vise-validate: ignore
 end
 
--- Gives the phone its own screen back.
+local function free_glass()
+    if old_glass == nil then
+        return
+    end
+    -- The game's own picture is not ours to free.
+    if old_glass.id ~= old_glass.before then
+        native("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", old_glass.id)
+    end
+    old_glass = nil
+end
+
+-- Gives the phone its own screen back. The game never does it by itself: without this, the
+-- phone shows the picture of its 3D model, a lock screen with a keypad.
+local function restore_glass()
+    if old_glass.before ~= nil and vise.native.handle_valid(old_glass.phone)
+        and shown_on(old_glass.phone) ~= old_glass.before then
+        show_on(old_glass.phone, old_glass.before)
+    end
+end
+
+-- Our picture is freed a little later: the frames being drawn still use it.
 local function leave_glass()
     if glass == nil then
         return
     end
-    local old = glass
-    glass = nil
-    if old.before ~= nil and vise.native.handle_valid(old.phone) and shown_on(old.phone) == old.id then
-        show_on(old.phone, old.before)
+    free_glass()
+    old_glass, glass = glass, nil
+    old_glass.ticks = GLASS_TICKS
+    restore_glass()
+    vise.log("angelia: phone given back, picture " .. tostring(old_glass.before) .. ", it shows "
+        .. tostring(shown_on(old_glass.phone)))
+end
+
+local function watch_old_glass()
+    if old_glass == nil then
+        return
     end
-    native("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", old.id)
+    restore_glass()
+    old_glass.ticks = old_glass.ticks - 1
+    if old_glass.ticks <= 0 then
+        vise.log("angelia: phone shows " .. tostring(shown_on(old_glass.phone)))
+        free_glass()
+    end
 end
 
 -- Draws with `paint` on the phone. False when there is no phone to draw on.
@@ -632,8 +666,12 @@ local function draw_on_glass(paint)
         if not ok or type(id) ~= "number" or id < 0 then
             return false
         end
-        glass = { id = id, phone = phone }
-        vise.log("angelia: drawing on the phone, picture " .. id)
+        local before = shown_on(phone)
+        if old_glass ~= nil and before == old_glass.id then
+            before = old_glass.before -- opened again before the phone changed
+        end
+        glass = { id = id, phone = phone, before = before ~= -1 and before or nil }
+        vise.log("angelia: drawing on the phone, picture " .. id .. " in place of " .. tostring(before))
     end
     if not native("HUD::SET_TEXT_RENDER_ID", "i32->", glass.id) then
         return false
@@ -649,9 +687,12 @@ local function draw_on_glass(paint)
     end
     -- The game puts its own picture back when a screen of the phone opens.
     local id = shown_on(phone)
-    if id ~= nil and id ~= glass.id then
-        if id >= 0 then
-            glass.before = id
+    if id == glass.id then
+        glass.settled = true
+    elseif id ~= nil then
+        if glass.settled and id ~= -1 then
+            glass.before, glass.settled = id, false
+            vise.log("angelia: the game shows picture " .. id)
         end
         show_on(phone, glass.id)
     end
@@ -675,6 +716,7 @@ end
 
 local function run_app(dt)
     local phone = vise.gameui.phone
+    watch_old_glass()
     local launched = app.tile ~= nil and phone.app_poll(app.tile) == app.tile
     if not app.open then
         if launched then
@@ -909,6 +951,9 @@ vise.on_tick(function(dt)
     end
 end)
 
-vise.on_unload(leave_glass)
+vise.on_unload(function()
+    leave_glass()
+    free_glass()
+end)
 
 vise.log("angelia: ready")

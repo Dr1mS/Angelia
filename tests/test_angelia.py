@@ -42,7 +42,11 @@ natives = {
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND"] = function() return glass.hand end,
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND"] = function() return nil end,
     ["ENTITY::GET_ENTITY_MODEL"] = function() return 99 end,
-    ["GRAPHICS::_ALLOCATE_RENDER_TARGET"] = function(w, h) glass.live[8] = true return 8 end,
+    ["GRAPHICS::_ALLOCATE_RENDER_TARGET"] = function(w, h)
+        local id = glass.live[8] and 9 or 8
+        glass.live[id] = true
+        return id
+    end,
     ["GRAPHICS::_DEALLOCATE_RENDER_TARGET"] = function(id)
         assert(glass.live[id] and glass.shown ~= id, "picture freed while shown")
         glass.live[id] = nil
@@ -666,10 +670,15 @@ class RoundTrip(unittest.TestCase):
         self.open_app()
         self.assertIn("Angelia", self.lua.value("screen_texts()"))
         self.assertEqual(self.lua.value("glass.shown"), 8)
+        self.lua.value("screen_texts()")
         self.lua.run("glass.shown = 4")  # the game shows another screen of its own
         self.lua.value("screen_texts()")
         self.assertEqual(self.lua.value("glass.shown"), 8)
         self.lua.run('press("BACKSPACE")')
+        self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8]")), (4, True))
+        self.lua.run("glass.shown = 8 tick(0.01)")  # the change was lost: made again
+        self.assertEqual(self.lua.value("glass.shown"), 4)
+        self.lua.run("for _ = 1, 20 do tick(0.01) end")
         self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8] == nil")), (4, True))
         self.lua.run('blocked = 0 down.BACKSPACE = true tick(0.01)')
         self.assertGreater(self.lua.value("blocked"), 0)  # the key does not close the phone too
@@ -679,6 +688,14 @@ class RoundTrip(unittest.TestCase):
         self.lua.value("screen_texts()")
         self.lua.run("unload()")
         self.assertEqual((self.lua.value("glass.shown"), self.lua.value("glass.live[8] == nil")), (4, True))
+
+    def test_app_opened_again_at_once(self):
+        self.open_app()
+        self.lua.value("screen_texts()")
+        self.lua.run('press("BACKSPACE") glass.shown = 8 home.launched = true tick(0.01)')
+        self.lua.value("screen_texts()")
+        self.lua.run('press("BACKSPACE") for _ = 1, 20 do tick(0.01) end')
+        self.assertEqual((self.lua.value("glass.shown"), self.lua.value("next(glass.live) == nil")), (3, True))
 
     def test_app_without_a_phone_in_hand(self):
         self.open_app()
