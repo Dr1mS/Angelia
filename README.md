@@ -1,9 +1,10 @@
 # Angelia: Claude in your GTA 6 phone
 
-You play GTA 6 while Claude Code works. When it has a question, your character's phone gets
-a text with the possible answers. Pick one, or type your own, and the session goes back to
-work. An Angelia app on the phone's home screen lists your agents, and lets you write to them
-first.
+You play GTA 6 while your coding agent works: Claude Code, Codex, Antigravity, or any agent
+[Diaulos](https://github.com/Dr1mS/Diaulos) connects. When it has a question, your character's
+phone gets a text with the possible answers. Pick one, or type your own, and the agent goes
+back to work. An Angelia app on the phone's home screen lists your agents, and lets you write
+to them first.
 
 [![Claude asks what to do next on the in-game phone, and the player answers from the beach](docs/demo.webp)](https://cdn.jsdelivr.net/gh/Dr1mS/Angelia@main/docs/demo.mp4)
 
@@ -17,7 +18,7 @@ not need that patch: with the official VISE, you get those two limits.
 | ![Three answers to pick from](docs/screenshots/02-claude-choices.jpg) | ![The three agents and what they are doing](docs/screenshots/05-angelia-app.jpg) | ![The texts and the replies](docs/screenshots/06-claude-thread.jpg) |
 
 ```
-Claude Code ── Diaulos ── relay.py ── VISE ── the in-game Messages app
+your agent ── Diaulos ── relay.py ── VISE ── the in-game Messages app
 ```
 
 In ancient Greek, *angelia* (ἀγγελία) is the message, the news someone brings.
@@ -35,12 +36,18 @@ pictures of the other agents are characters drawn for this mod, not their logos.
 
 ## Install
 
-You need Windows, Claude Code 2.1.234 or later, and GTA 6 offline with a launcher VISE knows.
+You need Windows, GTA 6 offline with a launcher VISE knows, and at least one agent: Claude
+Code (2.1.234 or later), the Codex CLI (0.149.0 or later), or Antigravity. Claude Code is not
+required. Diaulos also connects Mistral Vibe, not tried on Windows yet, and
+[your own scripts](https://github.com/Dr1mS/Diaulos#addresses-and-commands).
 
-### Let Claude Code do it
+<a name="let-claude-code-do-it"></a>
 
-Close the game, then paste this into Claude Code. It looks at what you already have, shows
-you its plan, and waits for your OK before it changes anything.
+### Let your agent do it
+
+Close the game, then paste this into Claude Code, Codex, Antigravity or another agent that can
+run commands on your PC. It looks at what you already have, shows you its plan, and waits for
+your OK before it changes anything.
 
 ```text
 Install Angelia for me: the mod that lets you text me on the in-game phone of GTA 6.
@@ -69,24 +76,33 @@ Steps:
    there, extract it to a new folder and run from it:
    .\Install-VISE.cmd /install "<the folder of step 2>" --no-trainer
    Then check that vise.ini says enable_luau_watch = true.
-4. Diaulos: if %USERPROFILE%\.agent-bridge\bridge.py exists, or "claude plugin list" shows
-   diaulos, keep it as it is. If not, run:
+4. Diaulos connects my agents. Ask me which ones I want to use, and keep what is already
+   connected: diaulos in "claude plugin list" or agent-bridge in "claude mcp list" for
+   Claude Code, diaulos in "codex mcp list" for Codex, agent-bridge in
+   %USERPROFILE%\.gemini\config\hooks.json for Antigravity.
+   If only Claude Code is missing, run:
    claude plugin marketplace add Dr1mS/Diaulos
    claude plugin install diaulos@diaulos
+   If another one is missing, extract the source code (zip) of
+   https://github.com/Dr1mS/Diaulos to a new folder and run from it:
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   It adds itself to the settings of the agents, and keeps a copy of each settings file
+   next to it, ending in .bak-agent-bridge.
 5. Angelia: ask me where to put it, then extract there the source code (zip) of
    https://github.com/Dr1mS/Angelia/releases/latest
 6. If I do not use Tequila Launcher, write the folder of step 2 in relay\game-folder.txt,
    next to relay.py, on one line.
 7. Tell me what you did and where the backups are. Then tell me how to play with it: the
-   "Use" part of Angelia's README, starting with a new Claude Code session.
+   "Use" part of Angelia's README, starting with a new session of my agent.
 ```
 
 ### By hand
 
 1. **Python** 3.8 or later, from [python.org](https://www.python.org/downloads/).
-2. **Diaulos** links Claude Code to other programs. In Claude Code 2.1.275 or later:
-   `/plugin install diaulos --marketplace Dr1mS/Diaulos`.
-   [Other ways to install it](https://github.com/Dr1mS/Diaulos#installation).
+2. **Diaulos** links your agent to other programs. In Claude Code 2.1.275 or later:
+   `/plugin install diaulos --marketplace Dr1mS/Diaulos`. For Codex, Antigravity or several
+   agents, run [its installer](https://github.com/Dr1mS/Diaulos#with-the-installer), then
+   restart their sessions.
 3. **VISE** loads the mods. With the game closed, follow
    [its install steps](https://github.com/letilav0/VISE#install-30-seconds).
 4. **Angelia**: extract the source code (zip) of the
@@ -98,12 +114,12 @@ Steps:
    settings of Tequila Launcher and copies the mod there. With another launcher, it asks once
    for the folder where VISE is installed. In a terminal: `python relay/relay.py`.
 2. Start the game and load a save. The window says "game linked".
-3. Tell a Claude Code session: "Ask me your questions through Diaulos at `ext:gta`: the
+3. Tell your agent: "Ask me your questions through Diaulos at `ext:gta`: the
    question with its question mark, then the choices numbered 1) 2) 3), one per line."
 4. When the text arrives, press Up while the notification is on screen: it opens the
-   conversation. The contact is called "Claude", or "Claude · folder" when several sessions
-   write to you. To choose the name yourself, start the relay with
-   `--name "claude:my_session=Boss"`.
+   conversation. The contact has the name of the agent, such as "Claude" or "Codex", or
+   "Claude · folder" when several sessions write to you. To choose the name yourself, start
+   the relay with `--name "claude:my_session=Boss"`.
 5. Pick a reply. **Something else...** opens a small window over the game, where you type:
    Enter sends, Esc cancels. The window takes the keyboard, so the game and its overlays
    should not react to what you type. With a controller, an on-screen keyboard opens instead:
@@ -116,10 +132,7 @@ Steps:
 A message without numbered choices arrives as a plain text, handy for "I'm done".
 
 **Your reply is not a permission.** Diaulos presents every message as coming from a
-teammate. You can pick an option, but Claude Code's permission prompts stay on the PC.
-
-Any agent Diaulos connects can write to you: Claude Code, Codex, Antigravity, Mistral Vibe,
-your own scripts. Claude Code, Codex and Antigravity have been tried with the game.
+teammate. You can pick an option, but the permission prompts of your agent stay on the PC.
 
 The pictures are in `game/icons`: `claude.png` for Claude Code, `codex.png`, `agy.png` for
 Antigravity, `vibe.png`, and `default.png` for the others and the app. Replace them, or add
