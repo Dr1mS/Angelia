@@ -743,7 +743,7 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.assertTrue(self.draws())
         self.assertEqual(self.lua.value("screen_texts()"), ["Task done!", "Claude · Mnemos"])
-        self.lua.run("for _ = 1, 40 do screen_texts() end")
+        self.lua.run("for _ = 1, 70 do screen_texts() end")
         self.assertEqual(self.lua.value("screen_texts()"), [])
         self.assertFalse(self.draws())
 

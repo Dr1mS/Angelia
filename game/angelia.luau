@@ -1161,7 +1161,7 @@ for row, cells in ipairs(AGY_ROWS) do
     end
 end
 local PET_SPARKS = { { -9, -14 }, { 8, -15 }, { -5, -17 }, { 5, -18 } }
-local CHEER_SECONDS = 3
+local CHEER_SECONDS = 6
 local pets = { clock = 0, was = {}, cheer = {} } -- by contact id: the last status, and until when it cheers
 
 local function kind_of(agent)
