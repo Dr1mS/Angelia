@@ -508,6 +508,7 @@ local function banner_due()
         if not player.busy or (banner.message.urgent and not player.scene) then
             return i
         end
+        banner.waited = true
     end
     return nil
 end
@@ -521,7 +522,8 @@ local function next_banner(dt)
         end
         local banner = table.remove(banners, due)
         local message, contact = banner.message, banner.contact
-        if #message.choices == 0 or contact.question == message and contact.handle:unread_count() > 0 then
+        local plain = #message.choices == 0 and not banner.waited
+        if plain or (#message.choices == 0 or contact.question == message) and contact.handle:unread_count() > 0 then
             contact.handle:notify(message.texts[1], { style = "sms" })
             banner_wait = BANNER_SECONDS
         end

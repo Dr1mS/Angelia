@@ -593,6 +593,16 @@ class RoundTrip(unittest.TestCase):
                 self.rounds(10)
                 self.assertEqual(self.lua.value("phone.banners"), ["The menu is done. How do I go on?"])
 
+    def test_no_banner_after_a_mission_for_a_text_read_during_it(self):
+        self.lua.run("game = { mission = true }")
+        self.rounds()
+        self.d.incoming.put(msg("m1", "Read on the way"))
+        self.d.incoming.put(msg("m2", "Not read", sender="codex:abc"))
+        self.rounds()
+        self.lua.run("phone.contacts[1].read = true game = {}")
+        self.rounds(30)
+        self.assertEqual(self.lua.value("phone.banners"), ["Not read"])
+
     def test_urgent_text_during_a_mission(self):
         self.lua.run("game = { mission = true, scene = true }")
         self.rounds()
