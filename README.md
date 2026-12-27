@@ -3,8 +3,8 @@
 You play GTA 6 while your coding agent works: Claude Code, Codex, Antigravity, or any agent
 [Diaulos](https://github.com/Dr1mS/Diaulos) connects. When it has a question, your character's
 phone gets a text with the possible answers. Pick one, or type your own, and the agent goes
-back to work. An Angelia app on the phone's home screen lists your agents, and lets you write
-to them first.
+back to work. An Angelia app on the phone's home screen lists your agents, shows what each one
+is doing with a small animated pet, and lets you write to them first.
 
 [![Claude asks what to do next on the in-game phone, and the player answers from the beach](docs/demo.webp)](https://cdn.jsdelivr.net/gh/Dr1mS/Angelia@main/docs/demo.mp4)
 
@@ -134,6 +134,29 @@ Steps:
 
 A message without numbered choices arrives as a plain text, handy for "I'm done".
 
+### The pets
+
+Claude Code, Codex and Antigravity each have a pet, from
+[Paros](https://github.com/Dr1mS/Paros). It looks up while the agent works, with the tool in use above its
+head ("Edit · relay.py", "Bash · Run the tests"), waves when it has a question for you, jumps
+when the turn is over, and sleeps when the session is closed.
+
+They live in the app. To keep an eye on them while you play, open **Settings** at the bottom
+of the app and set **Pets on the screen** to "At work" or "Always". Up to three show at once.
+They leave while the phone is out and during cutscenes.
+
+What is above a pet can end up in a stream or a video. It is only the name of the tool, with
+the name of the file or the short description the agent gave: never the command, the text it
+searches or the address it opens. To hide it, turn off **Show what agents do**.
+
+### During a mission
+
+While you are in a mission, in a cutscene or wanted by the police, texts still arrive, but
+without a notification. It comes about 8 seconds after things calm down. The agent is told
+once that you are busy, never why, so that it goes on with something else. If something
+cannot wait, a message that starts with `URGENT:` is announced at once, except in a cutscene.
+To get every notification at once, turn off **Quiet in missions** in the settings.
+
 **Your reply is not a permission.** Diaulos presents every message as coming from a
 teammate. You can pick an option, but the permission prompts of your agent stay on the PC.
 
@@ -162,7 +185,11 @@ messages and your save are not touched.
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
   for all mods. In a long conversation, only the last texts are shown.
 - The reply window needs the game in borderless or windowed mode.
-- Whether a session is working or ready is only known for Claude Code sessions on this PC.
+- What an agent is doing is only known for the Claude Code, Codex and Antigravity sessions on
+  this PC. The relay reads it from the journals these programs already keep there, a second or
+  so late. A turn with nothing new for 10 minutes counts as over for Codex and Antigravity.
+- VISE keeps 16 texts per conversation, and shows wrong ones past that. Angelia starts the
+  conversation again with its last 6 texts before it is full.
 - VISE and Angelia do not show in Tequila Launcher's Mods tab, which only lists the `.dll`
   and `.asi` files of its `mods` folder. They work all the same.
 
@@ -189,6 +216,8 @@ off. `enable_luau_watch` must stay `true` in `vise.ini`.
 | Your choice is picked up on a tick | `phone_comms.luau`: `poll_native_messenger`, then `on_reply` in `angelia.luau` |
 | An open reply is typed | `relay/reply_window.py`, opened by `Relay.ask`; with a controller, `open_keyboard` in `angelia.luau`, with `UI.keyboard` from VISE's `ui_kit` |
 | The app lists the agents | `relay.py`: `Relay.look`, then `run_app` and `draw_app` in `angelia.luau` |
+| A pet says what its agent is doing | `relay.py`: `agents_doing`, `describe`, then `draw_pet` in `angelia.luau` |
+| A text waits for the end of a mission | `angelia.luau`: `watch_player`, `next_banner`; `relay.py`: `Relay.tell_busy` |
 | The mod writes it to `scripts/.data/angelia.json` | `angelia.luau`: `publish`, with `vise.storage` |
 | The relay reads it | `relay.py`: `Game.read`, `Relay.collect` |
 | The reply wakes the session | `relay.py`: `Diaulos.send`, then `bridge.py send` |
