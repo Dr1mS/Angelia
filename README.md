@@ -1,0 +1,134 @@
+# Angelia: Claude in your GTA 6 phone
+
+You play GTA 6 while Claude Code works. When it has a question, your character's phone gets
+a text with the possible answers. Pick one, or type your own, and the session goes back to
+work. An Angelia app on the phone's home screen lists your agents, and lets you write to them
+first.
+
+![Angelia](docs/banner.png)
+
+```
+Claude Code ── Diaulos ── relay.py ── VISE ── the in-game Messages app
+```
+
+In ancient Greek, *angelia* (ἀγγελία) is the message, the news someone brings.
+[Diaulos](https://github.com/Dr1mS/Diaulos), which carries it, is named after a race there
+and back.
+
+Status: the first round trip worked in the game on December 27, 2026, on a single PC
+(Windows 11, Tequila 0.7.2 in native mode, GTA 6 1.0.2.1, VISE 1.1.0). It has not been tried
+anywhere else. Texts, replies and the reply window work in the game. The app is still being
+tested there: its icon shows up on the home screen, its screens have only passed the tests
+outside the game.
+
+This is an unofficial fan project, not affiliated with or endorsed by Anthropic, Rockstar
+Games or Take-Two. The Claude contact picture is fan art of Claude Code's mascot.
+
+## Install
+
+You need Windows, Python 3.8 or later, and GTA 6 offline with a launcher VISE knows.
+
+1. **Diaulos** links Claude Code to other programs. In Claude Code 2.1.275 or later:
+   `/plugin install diaulos --marketplace Dr1mS/Diaulos`.
+   [Other ways to install it](https://github.com/Dr1mS/Diaulos#installation).
+2. **VISE** loads the mods. With the game closed, follow
+   [its install steps](https://github.com/letilav0/VISE#install-30-seconds).
+3. **The relay.** Start it from this folder and leave it open:
+
+   ```powershell
+   python relay/relay.py
+   ```
+
+   It finds the game in the settings of Tequila Launcher and copies the mod there. With
+   another launcher, add the folder where VISE is installed:
+   `python relay/relay.py "C:/path/to/the/folder"`.
+
+## Use
+
+1. Load a save. The relay prints "game linked".
+2. Tell a Claude Code session: "Ask me your questions through Diaulos at `ext:gta`, with the
+   choices numbered 1) 2) 3) at the end."
+3. When the text arrives, press Up while the notification is on screen: it opens the
+   conversation. The contact is called "Claude", or "Claude · folder" when several sessions
+   write to you. To choose the name yourself, start the relay with
+   `--name "claude:my_session=Boss"`.
+4. Pick a reply. **Something else...** opens a small window over the game, where you type:
+   Enter sends, Esc cancels. The window takes the keyboard, so the game and its overlays
+   should not react to what you type. With a controller, an on-screen keyboard opens instead:
+   D-pad and A type, X deletes, Y sends, B cancels.
+5. Open **Angelia** on the phone's home screen to see every session Diaulos can reach, and
+   whether it is working, ready or waiting for your answer. Up and Down move, Enter opens,
+   Backspace goes back (D-pad, A and B on a controller). **Write a message...** starts a
+   conversation from the game.
+
+A message without numbered choices arrives as a plain text, handy for "I'm done".
+
+**Your reply is not a permission.** Diaulos presents every message as coming from a
+teammate. You can pick an option, but Claude Code's permission prompts stay on the PC.
+
+Any agent Diaulos connects can write to you: Claude Code, Codex, Antigravity, Mistral Vibe,
+your own scripts. Only Claude Code has been tried in the game.
+
+The pictures are in `game/icons`: `app.png` for the app, `claude.png` for Claude Code,
+`default.png` for the others. Replace them, or add `codex.png`, `agy.png`, `vibe.png` or `ext.png` (square, 256 px
+is plenty), then restart the relay.
+
+## Limits
+
+- 7 choices per question plus the open reply, 63 bytes per choice, 6 texts of 240 bytes per
+  message, 200 bytes for an open reply. A choice that is too long is cut on its button and
+  written in full in the text.
+- One question at a time per session. The next one waits for your reply.
+- Conversations sit at the bottom of the Messages list: VISE adds them after the game's own
+  ([VISE issue 554](https://github.com/letilav0/VISE/issues/554)).
+- The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
+  for all mods. In a long conversation, only the last texts are shown.
+- The reply window needs the game in borderless or windowed mode.
+- Whether a session is working or ready is only known for Claude Code sessions on this PC.
+
+## Why files and not a port
+
+VISE has a local HTTP access (DevBridge), off by default. In native mode, Tequila starts two
+`tequila.exe` processes, a wrapper and then the game, and VISE loads in both. The wrapper
+takes the port first and the game can no longer open it ("failed to bind" in `vise.log`).
+So the relay goes through two files in VISE's `scripts` folder, and the local access stays
+off. `enable_luau_watch` must stay `true` in `vise.ini`.
+
+## The path of a text
+
+| Step | Where |
+| --- | --- |
+| The session writes to `ext:gta` | Diaulos, the `send` tool, then `send()` in `bridge.py` |
+| The relay gets the message | Diaulos, `watch()` in `bridge.py`, read by `Diaulos._read` in `relay/relay.py` |
+| It separates the text and the choices | `relay.py`: `parse_message`, `for_game`, `split_texts`, `contact_names` |
+| It writes `scripts/angelia_inbox.luau` | `relay.py`: `Game.write` |
+| VISE hot-reloads that file | VISE, `plugins/luau/src/directory_watch.cpp` and `plugin.cpp` |
+| The mod reads the inbox and creates the text | `game/angelia.luau`: `read_inbox`, `show` |
+| The library hands it to the phone | VISE, `scripts/lib/phone_comms.luau`: `native_sms_sync`, `native_sms_sync_replies` |
+| VISE fills the Messages app | natives `VISE::_SMS_SEND` and `VISE::_SMS_SET_REPLIES`, `core/src/phone_comms.cpp` and `core/src/game_ui.cpp` |
+| Your choice is picked up on a tick | `phone_comms.luau`: `poll_native_messenger`, then `on_reply` in `angelia.luau` |
+| An open reply is typed | `relay/reply_window.py`, opened by `Relay.ask`; with a controller, `open_keyboard` in `angelia.luau`, with `UI.keyboard` from VISE's `ui_kit` |
+| The app lists the agents | `relay.py`: `Relay.look`, then `run_app` and `draw_app` in `angelia.luau` |
+| The mod writes it to `scripts/.data/angelia.json` | `angelia.luau`: `publish`, with `vise.storage` |
+| The relay reads it | `relay.py`: `Game.read`, `Relay.collect` |
+| The reply wakes the session | `relay.py`: `Diaulos.send`, then `bridge.py send` |
+
+## Uninstall
+
+Stop the relay, then delete the files whose name starts with `angelia` and
+`.data/angelia.json` from VISE's `scripts` folder.
+
+## License
+
+[Apache-2.0](LICENSE). The mod calls [VISE](https://github.com/letilav0/VISE) (MIT) and
+ships none of its files.
+
+## Tests
+
+```powershell
+python tests/test_angelia.py
+```
+
+The phone, the keyboard and VISE are fakes there, and the script runs in Lua 5.4, not in
+Luau. Without a Lua 5.4 library (Wireshark's, or the `LUA54` variable) the round trip tests
+are skipped. The last test goes through the real Diaulos.

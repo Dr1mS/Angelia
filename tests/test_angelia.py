@@ -1,0 +1,808 @@
+"""Tests outside the game: python tests/test_angelia.py
+
+The real angelia.luau runs in a Lua 5.4 library when the PC has one (the LUA54 variable, or
+Wireshark's), with a fake phone instead of phone_comms and a fake keyboard instead of
+ui_kit. A fake VISE reloads the relay's inbox and writes the mod's storage, in a folder of
+its own. Diaulos is replaced by a list, except in the last test, which goes through the real
+bridge.py with a folder of its own.
+"""
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "relay"))
+import relay  # noqa: E402
+
+LUA = os.environ.get("LUA54", r"C:\Program Files\Wireshark\lua54.dll")
+BRIDGE = os.path.expanduser("~/.agent-bridge/bridge.py")
+
+FAKE_VISE = r"""
+local provided = {}
+store = store or {}
+writes = 0
+blocked = 0
+keyboard = nil
+down = {}
+just = {}
+home = { open = true, launched = false }
+pictures = {}
+hud = nil
+drawn = {}
+picture = picture or { "0xABC" }
+vise = { log = function() end,
+    on_tick = function(f) tick = f end,
+    input = {
+        is_down = function(key) return down[key] == true end,
+        pad_is_down = function(button) return down["pad " .. button] == true end,
+        just_pressed = function(key) return just[key] == true end,
+        pad_just_pressed = function(button) return just["pad " .. button] == true end,
+    },
+    gameui = { picture_load = function(path)
+        loaded = path
+        pictures[path] = true
+        return picture[1], picture[2]
+    end, phone = {
+        app_add = function(id, label, icon)
+            home.tile = { id, label, icon }
+            return home.closed and false or 7
+        end,
+        app_poll = function(id)
+            local launched = home.launched
+            home.launched = false
+            return launched and id or 0
+        end,
+        app_dot = function(id, on) home.dot = on; return true end,
+        is_open = function() return home.open end,
+        screen_rect = function() return 0.775, 0.445, 0.175, 0.485 end,
+        overlay_set = function(token, active) home.overlay = active; return true end,
+    } },
+    native = { call = function(name, signature, group, action, related)
+        assert(name == "PAD::DISABLE_CONTROL_ACTION" and signature == "i32,u32,b->" and related)
+        blocked = blocked + 1
+    end },
+    storage = {
+        get = function(key) return store[key] end,
+        set = function(key, v) store[key] = v; writes = writes + 1; return true end,
+    },
+    exports = {
+    has = function(name) return provided[name] ~= nil end,
+    provide = function(name, f) provided[name] = f end,
+    call = function(name, ...)
+        if not provided[name] then error("no script provides '" .. name .. "'") end
+        return provided[name](...)
+    end } }
+phone = { contacts = {}, refuse = false }
+UI = { ticks = 0, tick = function() UI.ticks = UI.ticks + 1 end, text = function(text) table.insert(drawn, text) end }
+UI.image = function(...) record("image", ...) end
+UI.hud = function(f) hud = f end
+UI.draw = { GAME = { max_per_frame = 360 }, width = function() return 1920 end, height = function() return 1080 end,
+    count = function() return sprites end,
+    measure = function(text, size) return #text * size * 0.5 end,
+    shape = function(...) sprites = sprites + 1 record("shape", ...) end,
+    round_rect = function(...) sprites = sprites + 7 record("rect", ...) end,
+    text = function(text, x, y, opts)
+        sprites = sprites + #string.gsub(text, "%s", "")
+        table.insert(shown, text)
+        record("text", text, x, y, opts)
+    end }
+UI.input = { held = function(action) return held == action end }
+function UI.busy() return screen ~= nil end
+function UI.keyboard(opts)
+    keyboard = { value = "", max = opts.max, shift = false, opts = opts }
+    function keyboard:open() self.opened = true; screen = self end
+    function keyboard:draw() UI.text(#self.value .. " / " .. self.max); UI.text(self.value) end
+    return keyboard
+end
+function require(name)
+    if name == "ui_kit" then return UI end
+    assert(name == "phone_comms")
+    return { contact = function(spec)
+        if phone.refuse then return nil end
+        if phone.contacts[spec.id] then
+            phone.contacts[spec.id].spec = spec
+            return phone.contacts[spec.id]
+        end
+        local c = { spec = spec, texts = {}, replies = {}, sent = {}, thread = {}, banners = 0 }
+        function c:send_text(text, opts)
+            assert(#text <= 240, "text too long")
+            table.insert(self.texts, text)
+            table.insert(self.thread, { from = spec.name, text = text })
+            if not opts.silent then self.banners = self.banners + 1 end
+            if opts.replies then
+                assert(#opts.replies <= 8)
+                for _, r in ipairs(opts.replies) do assert(#r.id <= 63 and #r.label <= 63) end
+                self.replies = opts.replies
+            end
+            return true
+        end
+        function c:send_reply(text)
+            local said = text
+            for _, r in ipairs(self.replies) do
+                if r.id == text then said, self.replies = r.label, {} break end
+            end
+            table.insert(self.sent, said)
+            table.insert(self.thread, { from = "player", text = said })
+            self.spec.on_reply(text, self, {})
+            return true
+        end
+        function c:get_thread() return self.thread end
+        phone.contacts[spec.id] = c
+        table.insert(phone.contacts, c)
+        return c
+    end }
+end
+function pick(i, n)
+    local c = phone.contacts[i]
+    local r = c.replies[n]
+    c.replies = {}
+    c.spec.on_reply(r.id, c, {})
+end
+function record(...) table.insert(drawing, { ... }) end
+function screen_texts()
+    drawing, shown, sprites = {}, {}, 0
+    hud()
+    return shown
+end
+function press(key)
+    tick(0.3)
+    just[key] = true
+    tick(0.01)
+    just = {}
+end
+function draw()
+    drawn = {}
+    keyboard:draw(true)
+    return drawn
+end
+function json(v)
+    if type(v) == "table" then
+        local t = {}
+        if #v > 0 or next(v) == nil then
+            for _, x in ipairs(v) do t[#t + 1] = json(x) end
+            return "[" .. table.concat(t, ",") .. "]"
+        end
+        for k, x in pairs(v) do t[#t + 1] = json(tostring(k)) .. ":" .. json(x) end
+        return "{" .. table.concat(t, ",") .. "}"
+    elseif type(v) == "string" then
+        return '"' .. v:gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"'
+    end
+    return tostring(v)
+end
+"""
+
+
+class Lua:
+    def __init__(self):
+        d = self.d = ctypes.CDLL(LUA)
+        d.luaL_newstate.restype = ctypes.c_void_p
+        d.lua_tolstring.restype = ctypes.c_void_p
+        d.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
+        d.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        d.lua_settop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        d.luaL_loadbufferx.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p]
+        d.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ssize_t, ctypes.c_void_p]
+        self.L = d.luaL_newstate()
+        d.luaL_openlibs(self.L)
+        self.load()
+
+    def load(self):
+        """Like a start of the game: everything is forgotten, except the storage."""
+        self.run(FAKE_VISE)
+        with open(os.path.join(ROOT, "game", "angelia.luau"), encoding="utf-8") as f:
+            self.run(f.read())
+
+    def run(self, code):
+        raw = code.encode("utf-8")
+        failed = self.d.luaL_loadbufferx(self.L, raw, len(raw), b"=test", None) or \
+            self.d.lua_pcallk(self.L, 0, 1, 0, 0, None)
+        n = ctypes.c_size_t()
+        p = self.d.lua_tolstring(self.L, -1, ctypes.byref(n))
+        text = ctypes.string_at(p, n.value).decode("utf-8") if p else None
+        self.d.lua_settop(self.L, 0)
+        if failed:
+            raise RuntimeError(text)
+        return text
+
+    def value(self, expression):
+        return json.loads(self.run(f"return json({expression})"))
+
+
+class FakeVise:
+    """The scripts/ folder: reloads the inbox when it changes, writes .data/angelia.json."""
+
+    def __init__(self, folder):
+        self.scripts = os.path.join(folder, "scripts")
+        os.makedirs(os.path.join(self.scripts, ".data"))
+        os.makedirs(os.path.join(folder, "plugins"))
+        open(os.path.join(folder, "plugins", "vise-luau.asi"), "w").close()
+        self.lua, self.inbox = Lua(), None
+
+    def restart(self):
+        self.lua.load()
+        self.inbox = None
+
+    def tick(self):
+        try:
+            with open(os.path.join(self.scripts, "angelia_inbox.luau"), encoding="utf-8") as f:
+                code = f.read()
+        except OSError:
+            code = None
+        if code and code != self.inbox:
+            self.lua.run(code)
+            self.inbox = code
+        self.lua.run("tick(0.6)")
+        path = os.path.join(self.scripts, ".data", "angelia.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(self.lua.run("return json(store)"))
+        os.replace(path + ".tmp", path)
+
+
+class FakeDiaulos:
+    def __init__(self):
+        self.incoming, self.sent, self.closed = relay.queue.Queue(), [], False
+        self.live = {"claude:code-dd": ("Mnemos", "wakes on message"), "claude:other_one": ("Paros", "wakes on message")}
+
+    def sessions(self):
+        return self.live
+
+    def send(self, to, body):
+        if self.closed:
+            return False
+        self.sent.append((to, body))
+        return True
+
+
+class FakeWindow:
+    def __init__(self, ask):
+        self.ask, self.reply, self.closed = ask, None, False
+
+    def text(self):
+        return self.reply
+
+    def close(self):
+        self.closed = True
+
+
+QUESTION = "The menu is done. How do I go on?\n1) The tests\n2) The docs\n3) Stop here"
+AZERTY = {"2": ["é", "2"], ",": [",", "?"], "'": ["", ""]}
+
+
+def msg(i, body=QUESTION, sender="claude:code-dd"):
+    return {"id": i, "from": sender, "to": "ext:gta", "ts": "t", "body": body}
+
+
+class Text(unittest.TestCase):
+    def test_choices_at_the_end(self):
+        text, choices = relay.parse_message(QUESTION)
+        self.assertEqual(text, "The menu is done. How do I go on?")
+        self.assertEqual(choices, ["The tests", "The docs", "Stop here"])
+
+    def test_list_that_is_not_a_question(self):
+        self.assertEqual(relay.parse_message("Done:\n1. the menu\n2. the tests")[1], [])
+        self.assertEqual(relay.parse_message("All good?\n2) a\n3) b")[1], [])
+
+    def test_short_texts_and_whole_characters(self):
+        for text in ("é" * 5000, "word " * 2000, "🙂" * 300):
+            parts = relay.split_texts(text)
+            self.assertLessEqual(len(parts), relay.MAX_PARTS)
+            self.assertTrue(all(len(p.encode()) <= 240 for p in parts))
+
+    def test_contact_names(self):
+        a, b, c = "claude:Find_a_GTA_mod", "claude:Fix_it", "codex:abc"
+        self.assertEqual(relay.contact_names({a: "Code", c: "Code"}, {}), {a: "Claude", c: "Codex"})
+        self.assertEqual(relay.contact_names({a: "Code", b: "Paros"}, {}), {a: "Claude · Code", b: "Claude · Paros"})
+        self.assertEqual(relay.contact_names({a: "Code", b: "Code"}, {}), {a: "Claude · Code", b: "Claude · Fix it"})
+        self.assertEqual(relay.contact_names({a: "Code", b: ""}, {a: "Boss"}), {a: "Boss", b: "Claude · Fix it"})
+        self.assertEqual(relay.contact_names({"ext:Night_build": "x"}, {}), {"ext:Night_build": "Night build"})
+        self.assertEqual(relay.contact_names({"remote:laptop/claude:x": ""}, {}),
+                         {"remote:laptop/claude:x": "Claude · laptop"})
+
+    def test_kind_of_agent(self):
+        for address, kind in {"claude:a": "claude", "codex:abc": "codex", "remote:pc/vibe:abc": "vibe"}.items():
+            self.assertEqual(relay.agent_kind(address), kind)
+
+    def test_folders_listed_by_diaulos(self):
+        out = ('claude:a_b  C:\\Users\\me\\Code\\Paros  Claude Code inbox: wakes on message\n'
+               'codex:9da5ac22b4e6  "Fix the login"  /home/me/web/  Codex: wakes on message\n')
+        with mock.patch.object(relay.subprocess, "run", return_value=mock.Mock(stdout=out)):
+            self.assertEqual(relay.Diaulos("bridge.py").sessions(), {
+                "claude:a_b": ("Paros", "Claude Code inbox: wakes on message"),
+                "codex:9da5ac22b4e6": ("web", "Codex: wakes on message")})
+
+    def test_chosen_name(self):
+        self.assertEqual(relay.chosen_name("claude:a=b=Boss"), ("claude:a=b", "Boss"))
+        with self.assertRaises(relay.argparse.ArgumentTypeError):
+            relay.chosen_name("Boss")
+
+    def test_long_choice_readable_in_full(self):
+        long = "Rewrite the whole save module before touching anything else in the game"
+        text, choices = relay.for_game(msg("a", f"What now?\n1) {long}\n2) Nothing"))
+        self.assertLessEqual(len(text["choices"][0].encode()), 63)
+        self.assertIn(long, " ".join(text["texts"]))
+        self.assertEqual(choices[0], long)
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.d = folder.name
+
+    def file(self, *path, text=""):
+        path = os.path.join(self.d, *path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_game_found_through_the_launcher(self):
+        self.file("game", "plugins", "vise-luau.asi")
+        exe = self.file("game", "tequila.exe")
+        self.file("app.tequila.launcher", "launcher-config.json", text=json.dumps({"paths": {"larpExe": exe}}))
+        with mock.patch.dict(os.environ, APPDATA=self.d):
+            self.assertEqual(relay.find_game(None), os.path.dirname(exe))
+
+    def test_game_or_vise_missing(self):
+        with mock.patch.dict(os.environ, APPDATA=self.d):
+            with self.assertRaisesRegex(SystemExit, "Game not found"):
+                relay.find_game(None)
+        with self.assertRaisesRegex(SystemExit, "VISE is not installed"):
+            relay.find_game(self.d)
+
+    def test_diaulos_installed_or_as_a_plugin(self):
+        env = {"AGENT_BRIDGE_HOME": os.path.join(self.d, "bridge"), "CLAUDE_CONFIG_DIR": os.path.join(self.d, "claude")}
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaisesRegex(SystemExit, "Diaulos not found"):
+                relay.find_diaulos(None)
+            plugin = self.file("claude", "plugins", "cache", "x", "diaulos", "0.6.0", "bridge", "bridge.py")
+            self.assertEqual(relay.find_diaulos(None), plugin)
+            installed = self.file("bridge", "bridge.py")
+            self.assertEqual(relay.find_diaulos(None), installed)
+
+    def test_mod_copied_and_icon_named_after_its_content(self):
+        scripts = os.path.join(self.d, "scripts")
+        mod = os.path.dirname(self.file("game", "angelia.luau", text="a"))
+        self.file("game", "icons", "claude.png", text="icon")
+        self.file("game", "icons", "default.png", text="other")
+        first = relay.install_mod(mod, scripts)
+        self.assertEqual(relay.install_mod(mod, scripts), first)
+        self.file("game", "icons", "claude.png", text="new icon")
+        second = relay.install_mod(mod, scripts)
+        self.assertNotEqual(first["claude"], second["claude"])
+        self.assertEqual(first["default"], second["default"])
+        self.assertEqual(sorted(os.listdir(scripts)), sorted(["angelia.luau", *second.values()]))
+        self.file("game", "angelia.luau", text="b")
+        relay.install_mod(mod, scripts)
+        with open(os.path.join(scripts, "angelia.luau"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "b")
+
+
+@unittest.skipUnless(os.path.isfile(LUA), "no Lua 5.4 library")
+class RoundTrip(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.vise = FakeVise(self.folder)
+        self.lua = self.vise.lua
+        self.d, self.icons = FakeDiaulos(), {"claude": "claude_1.png", "default": "default_1.png"}
+        self.r = self.relay()
+
+    def relay(self):
+        r = relay.Relay(self.d, relay.Game(self.vise.scripts, self.icons, AZERTY), os.path.join(self.folder, "state.json"))
+        r.background, r.status = (lambda work: work()), lambda: {"code_dd": "busy"}
+        return r
+
+    def rounds(self, n=3):
+        for _ in range(n):
+            self.r.step()
+            self.vise.tick()
+        return self.r.step()
+
+    def texts(self, i=1):
+        return self.lua.value(f"phone.contacts[{i}].texts")
+
+    def press(self, key, shift=False):
+        """A key of a real keyboard, the way the kit hands it over."""
+        self.lua.run(f'down = {{ [{relay.to_lua(key)}] = true, SHIFT = {relay.to_lua(shift)} }}\n'
+                     f'keyboard.shift = {relay.to_lua(shift)}\n'
+                     f'keyboard:type({relay.to_lua(key.lower())})\ndown = {{}}')
+
+    def test_question_then_choice(self):
+        self.d.incoming.put(msg("m1"))
+        self.assertTrue(self.rounds())
+        self.assertEqual(self.texts(), ["The menu is done. How do I go on?"])
+        self.assertEqual(self.lua.value("phone.contacts[1].banners"), 1)
+        self.lua.run("pick(1, 2)")
+        self.rounds()
+        self.assertEqual(len(self.d.sent), 1)
+        to, body = self.d.sent[0]
+        self.assertEqual(to, "claude:code-dd")
+        self.assertIn("m1", body)
+        self.assertTrue(body.endswith("2) The docs"))
+        self.assertEqual(self.r.state, {"messages": [], "replies": [], "taken": []})
+
+    def test_open_reply(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertEqual(self.lua.value("phone.contacts[1].replies[4].label"), relay.OPEN_REPLY)
+        self.lua.run("pick(1, 4)")
+        self.assertTrue(self.lua.value("keyboard.opened"))
+        self.rounds()
+        self.assertEqual(self.d.sent, [])
+        self.lua.run('keyboard:type("a") keyboard:type("d") keyboard:type("d") keyboard:type(" ")')
+        self.press("2")
+        self.press("2", shift=True)
+        self.press(",", shift=True)
+        self.assertEqual(self.lua.value("keyboard.value"), "Add é2?")
+        self.lua.run("keyboard.opts.on_done(keyboard.value)")
+        self.assertEqual(self.lua.value("phone.contacts[1].sent"), ["Add é2?"])
+        self.rounds()
+        self.assertEqual(len(self.d.sent), 1)
+        self.assertTrue(self.d.sent[0][1].endswith(": Add é2?"))
+        ticks = self.lua.value("UI.ticks")
+        self.rounds()
+        self.assertEqual(self.lua.value("UI.ticks"), ticks)  # the kit rests once closed
+
+    def test_open_reply_that_looks_like_a_choice(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run('pick(1, 4) keyboard.opts.on_done("m1:2")')
+        self.rounds()
+        self.assertEqual([b.split(": ", 1)[1] for _, b in self.d.sent], ["m1:2"])
+
+    def test_open_reply_given_up(self):
+        for close in ("keyboard.opts.on_cancel()", 'keyboard.opts.on_done("  ")'):
+            with self.subTest(close):
+                self.d.incoming.put(msg("m" + str(len(close))))
+                self.rounds()
+                self.lua.run("pick(1, 4) " + close)
+                self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+                self.lua.run("pick(1, 1)")
+                self.rounds()
+                self.assertTrue(self.d.sent.pop()[1].endswith("1) The tests"))
+
+    def test_keyboard_edits_whole_characters(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 4)")
+        self.press("2")
+        self.lua.run("keyboard:delete()")
+        self.assertEqual(self.lua.value("keyboard.value"), "")
+        self.lua.run("keyboard:delete()")
+        for _ in range(150):
+            self.press("2")
+        self.assertEqual(self.lua.value("keyboard.value"), "é" * 100)
+        counter, shown = self.lua.value("draw()")
+        self.assertEqual(counter, "200 / 200")
+        self.assertEqual(shown, "é" * 22)
+        self.assertEqual(self.lua.value("keyboard.value"), "é" * 100)
+
+    def test_contact_icon(self):
+        self.d.incoming.put(msg("m1", "Hello"))
+        self.rounds()
+        self.assertIn("claude_1.png", self.lua.value("pictures"))
+        self.assertEqual(self.lua.value("phone.contacts[1].spec.avatar"), "0xABC")
+        self.icons["claude"] = "claude_2.png"
+        self.lua.run('picture = { "0xDEF" }')
+        self.r = self.relay()
+        self.d.incoming.put(msg("m2", "Hello again"))
+        self.rounds()
+        self.assertEqual(self.lua.value("phone.contacts[1].spec.avatar"), "0xDEF")
+        self.assertEqual(len(self.texts()), 2)  # same conversation
+        self.d.incoming.put(msg("m3", "Hello", sender="codex:abc"))
+        self.rounds()
+        self.assertIn("default_1.png", self.lua.value("pictures"))
+
+    def test_contact_renamed_when_a_second_session_writes(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertEqual(self.lua.value("phone.contacts[1].spec.name"), "Claude")
+        self.d.incoming.put(msg("m2", "Hello", sender="claude:other_one"))
+        self.rounds()
+        self.assertEqual(self.lua.value("phone.contacts[2].spec.name"), "Claude · Paros")
+        self.lua.run("pick(1, 1)")
+        self.d.incoming.put(msg("m3", "Done"))
+        self.rounds()
+        self.assertEqual(self.lua.value("phone.contacts[1].spec.name"), "Claude · Mnemos")
+        self.assertEqual(self.lua.value("#phone.contacts"), 2)
+        self.assertEqual(len(self.d.sent), 1)
+        del self.d.live["claude:other_one"]
+        self.d.incoming.put(msg("m4", "Hi", sender="codex:abc"))
+        self.d.incoming.put(msg("m5", "Alone again"))
+        self.rounds()
+        self.assertEqual(self.lua.value("phone.contacts[1].spec.name"), "Claude")
+
+    def test_texts_arrive_without_an_icon(self):
+        self.lua.run('picture = { false, "unavailable" }')
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), 0)
+        self.rounds(20)
+        self.assertEqual(len(self.texts()), 1)
+
+    def blocks(self, dt=0.1):
+        """Whether the game's controls are off on the next frame."""
+        self.lua.run(f"blocked = 0 tick({dt})")
+        return self.lua.value("blocked") > 100
+
+    def test_game_controls_off_only_while_typing(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertFalse(self.blocks())
+        for close in ("keyboard.opts.on_cancel()", 'keyboard.opts.on_done("Hi")'):
+            with self.subTest(close):
+                self.lua.run("pick(1, 4)")
+                self.assertTrue(all(self.blocks() for _ in range(50)))
+                self.lua.run(f'{close} screen = nil held = "accept"')
+                self.assertTrue(all(self.blocks() for _ in range(8)))  # Enter is still down
+                self.lua.run("held = nil")
+                self.assertFalse(self.blocks())
+
+    def test_game_controls_back_even_with_a_stuck_key(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run('pick(1, 4) keyboard.opts.on_cancel() screen = nil held = "accept"')
+        self.assertTrue(self.blocks(1))
+        self.assertFalse(self.blocks(1) and self.blocks(1))
+
+    def test_another_script_closes_the_keyboard(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 4) screen = nil")
+        self.blocks()
+        self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+        self.assertFalse(self.blocks(2) and self.blocks())
+
+    def with_window(self):
+        self.windows = []
+        self.r.game.window = True
+        self.r.open_window = lambda ask: self.windows.append(FakeWindow(ask)) or self.windows[-1]
+
+    def test_keyboard_types_in_the_window(self):
+        self.with_window()
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 4)")
+        self.assertTrue(self.lua.value("keyboard == nil"))
+        self.rounds()
+        self.assertEqual(len(self.windows), 1)
+        self.assertEqual(self.windows[0].ask["name"], "Claude")
+        self.assertEqual(self.windows[0].ask["question"], "The menu is done. How do I go on?")
+        self.windows[0].reply = ""  # given up
+        self.r.step()
+        self.vise.tick()
+        self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+        self.lua.run("pick(1, 4)")  # at once, before the relay has forgotten the first one
+        self.rounds()
+        self.assertEqual(len(self.windows), 2)
+        self.windows[1].reply = "Fais-le à ma façon : ça ira ?"
+        self.rounds(4)
+        self.assertEqual(self.lua.value("phone.contacts[1].sent"), ["Fais-le à ma façon : ça ira ?"])
+        self.assertEqual(len(self.d.sent), 1)
+        self.assertTrue(self.d.sent[0][1].endswith(": Fais-le à ma façon : ça ira ?"))
+        self.assertEqual((self.r.state["messages"], self.r.typed, self.r.window), ([], {}, None))
+
+    def test_window_closes_when_the_game_restarts(self):
+        self.with_window()
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 4)")
+        self.rounds()
+        self.vise.restart()
+        self.rounds()
+        self.assertTrue(self.windows[0].closed)
+        self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+
+    def test_controller_types_on_the_screen(self):
+        self.with_window()
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run('down["pad A"] = true pick(1, 4)')
+        self.rounds()
+        self.assertTrue(self.lua.value("keyboard.opened"))
+        self.assertEqual(self.windows, [])
+
+    def open_app(self):
+        self.rounds()
+        self.lua.run("home.launched = true")
+        self.rounds()
+
+    def test_app_lists_the_agents(self):
+        self.d.live["ext:gta"] = ("me", "program pid 1: reads with watch")
+        self.d.live["remote:laptop"] = ("paired machine", "gateway running")
+        self.d.live["agy:notes"] = ("Notes", "agy CLI, no process: wakes with agy -p")
+        self.rounds()
+        self.assertEqual(self.lua.value("home.tile"), ["angelia", "Angelia", "0xABC"])
+        self.assertEqual(self.lua.value("screen_texts()"), [])
+        self.open_app()
+        self.assertTrue(self.lua.value("home.overlay"))
+        texts = self.lua.value("screen_texts()")
+        self.assertEqual(texts[:-1], ["Angelia", "3 agents", "Claude · Mnemos", "Working", "Claude · Paros", "Ready",
+                                      "Antigravity", "Asleep, a message wakes it"])
+        self.lua.run('press("BACKSPACE")')
+        self.assertFalse(self.lua.value("home.overlay"))
+        self.assertEqual(self.lua.value("screen_texts()"), [])
+
+    def test_app_closes_with_the_phone(self):
+        self.open_app()
+        self.lua.run("home.open = false")
+        self.rounds()
+        self.lua.run("home.open = true")
+        self.assertEqual(self.lua.value("screen_texts()"), [])
+
+    def test_app_answers_a_question(self):
+        self.d.incoming.put(msg("m1"))
+        self.open_app()
+        self.assertTrue(self.lua.value("home.dot"))
+        self.assertIn("Waiting for your answer", self.lua.value("screen_texts()"))
+        self.lua.run('press("ENTER") press("DOWN")')
+        self.assertIn("2) The docs", self.lua.value("screen_texts()"))
+        self.lua.run('press("ENTER")')
+        self.rounds()
+        self.assertEqual(self.d.sent, [("claude:code-dd", "Reply from the GTA 6 phone to your message m1: 2) The docs")])
+        self.assertFalse(self.lua.value("home.dot"))
+        self.assertIn("Write a message...", self.lua.value("screen_texts()"))
+
+    def test_app_stays_within_the_sprites(self):
+        for i in range(6):
+            self.d.incoming.put(msg(f"m{i}", f"{i} " + "words " * 35))
+        self.d.incoming.put(msg("last", "Which one?\n" + "\n".join(f"{i}) A rather long choice, number {i}" for i in range(1, 6))))
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        self.assertIn("Which one?", self.lua.value("screen_texts()"))
+        self.assertLessEqual(self.lua.value("sprites"), 360)
+
+    def test_app_writes_first(self):
+        self.with_window()
+        self.open_app()
+        self.lua.run('press("DOWN") press("ENTER") press("ENTER")')
+        self.rounds()
+        self.assertEqual(self.windows[0].ask["question"], "Write a message")
+        self.lua.run('press("BACKSPACE")')  # typed in the window: not for the app
+        self.windows[0].reply = "Push it, s'il te plaît"
+        self.rounds(5)
+        sent = [("claude:other_one", "Message from the GTA 6 phone: Push it, s'il te plaît")]
+        self.assertEqual(self.d.sent, sent)
+        self.assertEqual(self.lua.value("phone.contacts[1].sent"), ["Push it, s'il te plaît"])
+        self.assertIn("Push it, s'il te plaît", self.lua.value("screen_texts()"))
+        self.assertEqual((self.r.state["taken"], self.lua.value("store.state.answers")), ([], []))
+        self.r = self.relay()
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.d.sent, sent)  # once
+
+    def test_app_with_a_controller(self):
+        self.with_window()
+        self.open_app()
+        self.lua.run('press("pad A") down["pad A"] = true press("pad A") down = {}')
+        self.assertTrue(self.lua.value("keyboard.opened"))
+        self.lua.run('screen = nil keyboard.opts.on_done("Go on")')
+        self.rounds(4)
+        self.assertEqual(self.d.sent, [("claude:code-dd", "Message from the GTA 6 phone: Go on")])
+
+    def test_nothing_new_nothing_written(self):
+        self.rounds()
+        before = self.lua.value("writes")
+        self.rounds()
+        self.assertEqual(self.lua.value("writes"), before)
+
+    def test_hostile_text(self):
+        hostile = '"]] .. error("out") --[[ \\ \n\r\0 " é 🙂 %s ?'
+        self.d.incoming.put(msg("m1", hostile))
+        self.rounds()
+        self.assertEqual(self.texts(), [" ".join(hostile.split())])
+
+    def test_two_questions_from_one_agent(self):
+        self.d.incoming.put(msg("m1"))
+        self.d.incoming.put(msg("m2", "And then?\n1) Yes\n2) No"))
+        self.d.incoming.put(msg("m3", "Hello", sender="codex:abc"))
+        self.rounds()
+        self.assertEqual(len(self.texts(1)), 1)
+        self.assertEqual(self.texts(2), ["Hello"])
+        self.lua.run("pick(1, 1)")
+        self.rounds()
+        self.assertEqual(self.texts(1)[-1], "And then?")
+        self.lua.run("pick(1, 2)")
+        self.rounds()
+        self.assertEqual([b.split(": ")[-1] for _, b in self.d.sent], ["1) The tests", "2) No"])
+
+    def test_game_closed_then_open(self):
+        self.d.incoming.put(msg("m1"))
+        self.assertFalse(self.r.step())
+        self.r = self.relay()  # the relay restarts too
+        self.assertTrue(self.rounds())
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_question_comes_back_after_a_restart(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(len(self.texts()), 1)
+        self.lua.run("pick(1, 3)")
+        self.rounds()
+        self.assertEqual(len(self.d.sent), 1)
+
+    def test_answer_then_restart_before_the_relay_reads(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 3)")
+        self.vise.restart()
+        self.vise.tick()
+        self.assertEqual(self.lua.value("#phone.contacts"), 0)
+        self.rounds()
+        self.assertTrue(self.d.sent[0][1].endswith("3) Stop here"))
+
+    def test_closed_session(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.d.closed = True
+        self.lua.run("pick(1, 1)")
+        self.rounds()
+        self.assertIn("not delivered", self.texts()[-1])
+
+    def test_phone_refuses(self):
+        self.lua.run("phone.refuse = true")
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.assertIn("refused", self.d.sent[0][1])
+
+    def test_too_many_choices(self):
+        self.d.incoming.put(msg("m1", "Which one?\n" + "\n".join(f"{i}) x" for i in range(1, 9))))
+        self.r.step()
+        self.assertIn("at most 7 choices", self.d.sent[0][1])
+
+    @unittest.skipUnless(os.path.isfile(BRIDGE), "no Diaulos")
+    def test_with_the_real_diaulos(self):
+        env = dict(os.environ, AGENT_BRIDGE_HOME=os.path.join(self.folder, "bridge"))
+        log = open(os.path.join(self.folder, "log.txt"), "w+", encoding="utf-8")
+        self.addCleanup(log.close)
+        p = subprocess.Popen([sys.executable, "-u", os.path.join(ROOT, "relay", "relay.py"),
+                              self.folder, "--diaulos", BRIDGE,
+                              "--state", os.path.join(self.folder, "s.json")],
+                             env=env, stdout=log, stderr=log)
+        try:
+            # A second program listens on ext:test: `send` only writes to a known address.
+            agent = subprocess.Popen([sys.executable, "-u", BRIDGE, "watch", "ext:test", "--json"],
+                                     env=env, stdout=subprocess.PIPE, encoding="utf-8")
+            try:
+                for _ in range(40):
+                    time.sleep(0.5)
+                    sent = subprocess.run([sys.executable, BRIDGE, "send", "ext:gta", "-", "--from", "ext:test"],
+                                          input=QUESTION, env=env, encoding="utf-8", capture_output=True)
+                    if sent.returncode == 0:
+                        break
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                for _ in range(40):
+                    time.sleep(0.5)
+                    self.vise.tick()
+                    if self.lua.value("#phone.contacts"):
+                        break
+                self.lua.run("pick(1, 1)")
+                self.vise.tick()
+                received = json.loads(agent.stdout.readline())
+                self.assertEqual(received["from"], "ext:gta")
+                self.assertTrue(received["body"].endswith("1) The tests"))
+            finally:
+                agent.kill()
+                agent.wait()
+                agent.stdout.close()
+        finally:
+            # On Windows, stopping the relay does not tell its child: stop both.
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+            else:
+                p.terminate()
+            p.wait()
+
+
+if __name__ == "__main__":
+    unittest.main()

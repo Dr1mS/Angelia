@@ -1,0 +1,775 @@
+--!nonstrict
+-- Angelia: a question from an agent (Claude Code, Codex...) becomes a text message with
+-- replies on the in-game phone. An app on its home screen lists the agents, and writes to them.
+--
+-- A script can neither read a file nor open a port, so it talks to the relay
+-- (relay/relay.py) through what VISE already does:
+--
+--   relay to game: the relay writes angelia_inbox.luau next to this file. VISE hot-reloads
+--                  it, and it offers its messages as "angelia.inbox".
+--   game to relay: vise.storage, which VISE saves to .data/angelia.json.
+--
+-- The inbox holds everything unfinished. A message that leaves it is forgotten here too.
+--
+-- The code sticks to what Luau and Lua 5.4 share (no types, no +=, no continue): the tests
+-- run it outside the game.
+
+local PhoneComms = require("phone_comms")
+local UI = require("ui_kit")
+
+local POLL_SECONDS = 0.5 -- time between two looks at the inbox
+local ICON_TRIES = 20 -- the picture store is not ready on the first ticks
+local OPEN_REPLY = 0 -- reply number of "Something else..."
+local OPEN_REPLY_MAX = 200 -- bytes; the phone takes 240
+local FIELD_BYTES = 45 -- what fits in the keyboard's field
+
+-- The game's own actions, by name hash: the ones VISE's menu switches off while it is open.
+local GAME_ACTIONS = {
+    0x911CB09E, -- game_menu_up
+    0x4403F97F, -- game_menu_down
+    0xAD7FCC5B, -- game_menu_left
+    0x65F9EC5B, -- game_menu_right
+    0x43DBF61F, -- game_menu_accept
+    0x308588E6, -- game_menu_cancel
+    0xFBD7B3E6, -- game_menu_option
+    0xCBD5B26E, -- game_menu_tab_left
+    0x110AD1D2, -- game_menu_tab_right
+    0x6319DB71, -- frontend_up
+    0x05CA7C52, -- frontend_down
+    0xA65EBAB4, -- frontend_left
+    0xDEB34313, -- frontend_right
+    0xC7B5340A, -- frontend_accept
+    0x156F7119, -- frontend_cancel
+    0x6DB8C62F, -- frontend_x
+    0x7C0162C0, -- frontend_y
+    0x4CF871D0, -- phone
+    0xDD833287, -- cellphone_cancel
+    0x580C4473, -- hud_special
+    0xCEE12B50, -- special_ability
+    0xD9D0E1C0, -- jump
+    0x8FFC75D6, -- sprint
+    0xCEFD9220, -- enter
+    0xFEFAB9B4, -- veh_exit
+    0x07CE1E61, -- attack
+    0xF84FA74F, -- aim
+    0x215BD5F2, -- melee_attack_light
+    0x72C288E6, -- melee_attack_heavy
+    0xE30CD707, -- reload
+    0xAC4BD4F1, -- open_wheel_menu
+    0xB73BCA77, -- context
+    0xD51B784F, -- context_y
+    0xDE794E3E, -- cover
+    0xF4330038, -- veh_attack
+    0xD7CAFCEF, -- veh_aim
+    0x63A0D258, -- veh_horn
+    0x65D24C98, -- veh_handbrake
+    0x4D8FB4C1, -- move_lr
+    0xFDA83190, -- move_ud
+    0x8FD015D8, -- move_up_only
+    0xD27782E3, -- move_down_only
+    0x7065027D, -- move_left_only
+    0xB4E465B4, -- move_right_only
+    0xDB096B85, -- duck
+    0x06052D11, -- dive
+    0xA987235F, -- look_lr
+    0xD2047988, -- look_ud
+    0x9959A6F0, -- look_behind
+    0x7F8D09B8, -- next_camera
+    0xF1E2852C, -- veh_move_lr
+    0x8A81C00C, -- veh_move_ud
+    0x9DF54706, -- veh_move_left_only
+    0x97A8FD98, -- veh_move_right_only
+    0x5B9FD4E2, -- veh_accelerate
+    0x6E1F639B, -- veh_brake
+    0xF1C341BA, -- veh_attack2
+    0x27AD4433, -- veh_passenger_attack
+    0xEE2804D0, -- veh_passenger_aim
+    0xF1301666, -- veh_headlight
+    0x22E0F7E7, -- veh_next_radio
+    0x9785CE13, -- veh_prev_radio
+    0x080B8809, -- select_weapon
+    0xDD1F39CD, -- weapon_wheel_ud
+    0xD14898A0, -- weapon_wheel_lr
+    0xC70843F0, -- weapon_wheel_next
+    0x8601EC91, -- weapon_wheel_prev
+    0xD0842EDF, -- select_next_weapon
+    0xF78D7337, -- select_prev_weapon
+    0x9469BE68, -- draw_weapon
+    0x0283C582, -- attack2
+    0xB2F377E8, -- melee_attack
+    0xB5EEEFB7, -- melee_block
+    0x1BFC061D, -- melee_attack_alternate
+    0x972F8D1E, -- character_wheel
+    0x889A626F, -- veh_select_next_weapon
+    0x0C97BAC7, -- veh_select_prev_weapon
+    0xF19BE385, -- context_secondary
+    0xD82E0BD2, -- frontend_pause
+    0x4A903C11, -- frontend_pause_alternate
+}
+
+local APP_ID = "angelia"
+local APP_KIND = 1634625388 -- names this app to the phone while its screen is open
+local WRITE = "to:" -- starts the key of a text the player writes first
+local STATUS = { -- what the relay knows of an agent: words, and the color of its dot
+    question = { "Waiting for your answer", { 217, 119, 87 } },
+    busy = { "Working", { 92, 200, 120 } },
+    idle = { "Ready", { 115, 158, 242 } },
+    asleep = { "Asleep, a message wakes it", { 128, 120, 140 } },
+}
+
+local contacts = {} -- contact id -> { handle, name, icon, question = the message waiting, or nil }
+local inbox_seen -- number of the last inbox read
+local results = {} -- message id -> "ok" or "refused"
+local answers = {} -- message id -> reply number, or text. "to:<contact id>:<n>" -> text
+local asking = {} -- message id, or "to:<contact id>" -> number of the request, while the
+-- relay's window is open
+local requests = 0
+local has_window = false -- whether the relay can open that window
+local keys = {} -- what the player's keyboard types: key -> { plain, shifted }
+local typing -- while the keyboard is open: a function that gives up
+local ui_seconds = 0 -- how long the kit still runs after its keyboard closed
+local icons = {} -- picture file -> its key, or false when the game refuses it
+local icon_tries = {} -- picture file -> how many times it was asked for
+local agents = {} -- what the app lists: { contact = { id, name, subtitle, icon }, status }
+local app = { open = false, selected = 1 } -- the app: tile, agent = the contact id shown, or nil
+
+-- An answer the relay has not read yet survives a restart of the game.
+local saved = vise.storage.get("state")
+if type(saved) == "table" and type(saved.answers) == "table" then
+    for id, answer in pairs(saved.answers) do
+        answers[id] = answer
+    end
+end
+
+local function publish()
+    vise.storage.set("state", { inbox = inbox_seen, results = results, answers = answers, asking = asking, app = app.open })
+end
+
+---------------------------------------------------------------- icon
+
+-- True once the picture is settled: loaded, or refused for good. The relay gives each
+-- picture its own file name, because VISE never reads a file again.
+local function icon_ready(file)
+    if icons[file] ~= nil then
+        return true
+    end
+    icon_tries[file] = (icon_tries[file] or 0) + 1
+    local ok, key, why = pcall(vise.gameui.picture_load, file)
+    if ok and type(key) == "string" then
+        icons[file] = key
+    elseif icon_tries[file] < ICON_TRIES then
+        return false
+    else
+        icons[file] = false
+        vise.log("angelia: no contact icon: " .. tostring(why or key))
+    end
+    return true
+end
+
+local function icons_ready(inbox)
+    local ready = icon_ready(inbox.app_icon)
+    for _, list in ipairs({ inbox.messages, inbox.agents }) do
+        for _, item in ipairs(list) do
+            ready = icon_ready(item.contact.icon) and ready
+        end
+    end
+    return ready
+end
+
+---------------------------------------------------------------- open reply
+
+-- The kit types one key at a time and knows the US layout. The relay sends what each key
+-- gives on the player's own keyboard, so an AZERTY one types its accents.
+local function typed(key)
+    local pair = keys[key]
+    if pair ~= nil and vise.input.is_down(key) then
+        local char = pair[vise.input.is_down("SHIFT") and 2 or 1]
+        if char ~= nil and char ~= "" then
+            return char
+        end
+    end
+    return key
+end
+
+-- True on a byte that continues a UTF-8 character.
+local function continues(text, at)
+    local byte = string.byte(text, at)
+    return byte ~= nil and byte >= 0x80 and byte < 0xC0
+end
+
+local function without_last_char(text)
+    local cut = #text
+    while continues(text, cut) do
+        cut = cut - 1
+    end
+    return string.sub(text, 1, cut - 1)
+end
+
+local function ending(text, size)
+    local from = math.max(#text - size + 1, 1)
+    while continues(text, from) do
+        from = from + 1
+    end
+    return string.sub(text, from)
+end
+
+-- Lasts one frame: if this script stops, the game has its controls back at once.
+local function block_game()
+    for _, action in ipairs(GAME_ACTIONS) do
+        pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, action, true)
+        pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 2, action, true)
+    end
+end
+
+-- The key that closed the keyboard must not reach the game either.
+local function closing_key_held()
+    return vise.input.is_down("ESCAPE") or UI.input.held("accept") or UI.input.held("back") or UI.input.held("extra")
+end
+
+local function run_keyboard(dt)
+    if typing == nil and ui_seconds <= 0 and not app.open then
+        return
+    end
+    ui_seconds = math.max(ui_seconds - dt, 0)
+    UI.tick(dt)
+    if typing ~= nil and not UI.busy() then
+        typing() -- another script took the screen
+    end
+    if typing ~= nil or ui_seconds > 1.2 or (ui_seconds > 0 and closing_key_held()) then
+        block_game()
+    end
+end
+
+local function open_keyboard(name, on_text, on_cancel)
+    local function close(finish, text)
+        typing = nil
+        ui_seconds = 1.5
+        finish(text)
+    end
+    typing = function()
+        close(on_cancel)
+    end
+    local keyboard = UI.keyboard({
+        title = "Reply to " .. name,
+        max = OPEN_REPLY_MAX,
+        on_done = function(value)
+            local text = string.match(value, "^%s*(.-)%s*$")
+            if text == "" then
+                close(on_cancel)
+            else
+                close(on_text, text)
+            end
+        end,
+        on_cancel = function()
+            close(on_cancel)
+        end,
+    })
+    -- The kit capitalizes every word. A sentence only needs its first letter.
+    function keyboard.type(self, key)
+        local char = typed(key)
+        if self.shift or self.value == "" then
+            char = string.upper(char)
+        end
+        self.shift = false
+        if #self.value + #char <= self.max then
+            self.value = self.value .. char
+        end
+    end
+    function keyboard.delete(self)
+        self.value = without_last_char(self.value)
+    end
+    -- The kit draws the whole value on one line: a long one would leave the screen. Show
+    -- its end, and keep the real length in the counter.
+    local draw = keyboard.draw
+    function keyboard.draw(self, on_top)
+        local value, write = self.value, UI.text
+        self.value = ending(value, FIELD_BYTES)
+        local wrong = #self.value .. " / " .. self.max
+        UI.text = function(text, ...)
+            return write(text == wrong and (#value .. " / " .. self.max) or text, ...)
+        end
+        local ok, err = pcall(draw, self, on_top)
+        self.value, UI.text = value, write
+        if not ok then
+            error(err, 0)
+        end
+    end
+    keyboard:open()
+end
+
+---------------------------------------------------------------- messages
+
+local function reply_options(message)
+    local options = {}
+    for i, label in ipairs(message.choices) do
+        table.insert(options, { id = message.id .. ":" .. tostring(i), label = label })
+    end
+    table.insert(options, { id = message.id .. ":" .. tostring(OPEN_REPLY), label = message.open_reply })
+    return options
+end
+
+local function answer(message, value)
+    answers[message.id] = value
+    publish()
+    vise.log("angelia: message " .. message.id .. " answered")
+end
+
+local function finish_open_reply(contact, message, text)
+    if text == "" then
+        -- The phone dropped the replies when one was picked: ask again.
+        contact.handle:send_text(message.texts[#message.texts], { silent = true, replies = reply_options(message) })
+        return
+    end
+    contact.question = nil
+    contact.handle:send_reply(text)
+    answer(message, text)
+end
+
+-- Ask the player for a text: `finish` gets "" when they give up.
+-- A controller types on the screen. A keyboard types in the relay's window: here, its keys
+-- would also reach the game and its overlays.
+local function write_text(key, name, finish)
+    if has_window and not vise.input.pad_is_down("A") then
+        requests = requests + 1
+        asking[key] = requests
+        publish()
+        return
+    end
+    open_keyboard(name, finish, function()
+        finish("")
+    end)
+end
+
+local function on_reply(contact, reply_id)
+    local message = contact.question
+    -- A choice is "<message>:<number>". The text of an open reply comes here too, once sent.
+    local id, number = string.match(reply_id, "^(.+):(%d+)$")
+    if message == nil or id ~= message.id then
+        return
+    end
+    number = tonumber(number)
+    if number ~= OPEN_REPLY then
+        contact.question = nil
+        answer(message, number)
+        return
+    end
+    write_text(message.id, contact.name, function(text)
+        finish_open_reply(contact, message, text)
+    end)
+end
+
+local function contact_for(spec)
+    local contact = contacts[spec.id] or {}
+    if contact.handle ~= nil and contact.name == spec.name and contact.icon == spec.icon then
+        return contact
+    end
+    -- With a known id, this updates the contact and keeps its conversation.
+    local handle = PhoneComms.contact({
+        id = spec.id,
+        name = spec.name,
+        subtitle = spec.subtitle,
+        avatar = icons[spec.icon] or nil,
+        color = { 217, 119, 87 },
+        on_reply = function(reply_id)
+            on_reply(contact, reply_id)
+        end,
+    })
+    if handle == nil then
+        return nil
+    end
+    contact.handle, contact.name, contact.icon = handle, spec.name, spec.icon
+    contacts[spec.id] = contact
+    return contact
+end
+
+-- message = { id, contact = { id, name, subtitle, icon }, texts, choices, open_reply }
+-- Returns "ok", "refused" (the phone does not take it), or nil when a question is already
+-- waiting in this conversation: the message then stays in the inbox.
+local function show(message)
+    local contact = contact_for(message.contact)
+    if contact == nil then
+        return "refused"
+    end
+    local asks = #message.choices > 0
+    if asks and contact.question ~= nil then
+        return nil
+    end
+    for i, text in ipairs(message.texts) do
+        -- One banner per message: the texts after the first arrive silently.
+        local opts = { silent = i > 1 }
+        if asks and i == #message.texts then
+            opts.replies = reply_options(message)
+        end
+        local ok = contact.handle:send_text(text, opts)
+        if not ok and i == 1 then
+            return "refused"
+        end
+    end
+    if asks then
+        contact.question, contact.open_reply = message, message.open_reply
+    end
+    return "ok"
+end
+
+-- A text the player writes first, from the app.
+local function send_first(agent, text)
+    if text == "" then
+        return
+    end
+    local contact = contacts[agent.contact.id] or contact_for(agent.contact)
+    if contact == nil then
+        return
+    end
+    contact.handle:send_reply(text)
+    local n = 1
+    while answers[WRITE .. agent.contact.id .. ":" .. n] ~= nil do
+        n = n + 1
+    end
+    answers[WRITE .. agent.contact.id .. ":" .. n] = text
+    publish()
+end
+
+local function agent_of(id)
+    for _, agent in ipairs(agents) do
+        if agent.contact.id == id then
+            return agent
+        end
+    end
+    return nil
+end
+
+local function keep(entries, present)
+    local kept = {}
+    for id, value in pairs(entries) do
+        if present[id] or string.sub(id, 1, #WRITE) == WRITE then
+            kept[id] = value
+        end
+    end
+    return kept
+end
+
+-- What came out of the relay's window: "" when the player gave up.
+local function take_typed(key, text)
+    asking[key] = nil
+    if string.sub(key, 1, #WRITE) == WRITE then
+        local agent = agent_of(string.sub(key, #WRITE + 1))
+        if agent ~= nil then
+            send_first(agent, text)
+        end
+        return
+    end
+    for _, contact in pairs(contacts) do
+        if contact.question ~= nil and contact.question.id == key then
+            finish_open_reply(contact, contact.question, text)
+            return
+        end
+    end
+end
+
+-- inbox = { number, keys, window, messages, agents, app_icon,
+--           typed = { [key] = { request, text } }, taken = { keys of answers the relay has } }
+local function read_inbox()
+    if not vise.exports.has("angelia.inbox") then
+        return
+    end
+    -- nil when the inbox has not changed since the last look.
+    local inbox = vise.exports.call("angelia.inbox", inbox_seen or "")
+    if inbox == nil or not icons_ready(inbox) then
+        return
+    end
+    inbox_seen = inbox.number
+    keys = inbox.keys
+    has_window = inbox.window
+    agents = inbox.agents
+    app.icon = inbox.app_icon
+    local present = {}
+    for _, message in ipairs(inbox.messages) do
+        present[message.id] = true
+    end
+    results = keep(results, present)
+    answers = keep(answers, present)
+    asking = keep(asking, present)
+    for _, key in ipairs(inbox.taken) do
+        answers[key] = nil
+    end
+    for _, message in ipairs(inbox.messages) do
+        if results[message.id] == nil and answers[message.id] == nil then
+            results[message.id] = show(message)
+        end
+    end
+    for key, typed_text in pairs(inbox.typed) do
+        if typed_text.request == asking[key] then
+            take_typed(key, typed_text.text)
+        end
+    end
+    publish()
+end
+
+---------------------------------------------------------------- the app
+
+local function status_of(agent)
+    local contact = contacts[agent.contact.id]
+    if contact ~= nil and contact.question ~= nil then
+        return STATUS.question
+    end
+    return STATUS[agent.status] or STATUS.idle
+end
+
+-- What the player can pick on the screen shown: { label, run }.
+local function app_rows()
+    local rows = {}
+    local agent = app.agent and agent_of(app.agent)
+    if agent == nil then
+        for _, listed in ipairs(agents) do
+            table.insert(rows, { listed.contact.name, function()
+                app.agent, app.selected = listed.contact.id, 1
+            end })
+        end
+        return rows
+    end
+    local contact = contacts[agent.contact.id]
+    local message = contact and contact.question
+    if message ~= nil then
+        for _, option in ipairs(reply_options(message)) do
+            table.insert(rows, { option.label, function()
+                contact.handle:send_reply(option.id)
+                app.selected = 1
+            end })
+        end
+    else
+        table.insert(rows, { "Write a message...", function()
+            write_text(WRITE .. agent.contact.id, agent.contact.name, function(text)
+                send_first(agent, text)
+            end)
+        end })
+    end
+    return rows
+end
+
+local function set_app(open)
+    app.open, app.agent, app.selected, app.wait = open, nil, 1, 0.25
+    vise.log("angelia: app " .. (open and "opened" or "closed"))
+    pcall(vise.gameui.phone.overlay_set, APP_KIND, open, "Angelia")
+    publish()
+end
+
+local function pressed(key, button)
+    return vise.input.just_pressed(key) or vise.input.pad_just_pressed(button)
+end
+
+local function run_app(dt)
+    local phone = vise.gameui.phone
+    if not app.open then
+        if app.tile ~= nil and phone.app_poll(app.tile) == app.tile then
+            set_app(true)
+        end
+        return
+    end
+    if not phone.is_open() then
+        set_app(false)
+        return
+    end
+    if typing ~= nil or ui_seconds > 0 or next(asking) ~= nil then
+        app.wait = 0.25 -- the keys belong to the text being written
+        return
+    end
+    block_game()
+    if app.wait > 0 then -- the key that opened this screen is still down
+        app.wait = app.wait - dt
+        return
+    end
+    if app.agent ~= nil and agent_of(app.agent) == nil then
+        app.agent, app.selected = nil, 1 -- that session has closed
+    end
+    local rows = app_rows()
+    app.selected = math.max(math.min(app.selected, #rows), 1)
+    if pressed("UP", "DPAD_UP") then
+        app.selected = app.selected > 1 and app.selected - 1 or math.max(#rows, 1)
+    elseif pressed("DOWN", "DPAD_DOWN") then
+        app.selected = app.selected < #rows and app.selected + 1 or 1
+    elseif pressed("ENTER", "A") and rows[app.selected] ~= nil then
+        rows[app.selected][2]()
+    elseif pressed("BACKSPACE", "B") then
+        if app.agent ~= nil then
+            app.agent, app.selected = nil, 1
+        else
+            set_app(false)
+        end
+    end
+end
+
+-- The tile on the home screen. The phone only takes it at some moments: try again.
+local function keep_tile()
+    if app.icon == nil or not icons[app.icon] then
+        return
+    end
+    local phone = vise.gameui.phone
+    if app.tile == nil then
+        local ok, id = pcall(phone.app_add, APP_ID, "Angelia", icons[app.icon])
+        if ok and type(id) == "number" and id > 0 then
+            app.tile = id
+        end
+        return
+    end
+    local waiting = false
+    for _, contact in pairs(contacts) do
+        waiting = waiting or contact.question ~= nil
+    end
+    if waiting ~= app.dot then
+        local ok, done = pcall(phone.app_dot, app.tile, waiting)
+        if ok and done then
+            app.dot = waiting
+        end
+    end
+end
+
+-- The kit draws with the game's own sprites, one for each letter, and the game shows 400 a
+-- frame for all mods. The kit stops at 360: what matters is drawn first.
+local LAST_SPRITES = 15 -- kept for the line at the bottom
+local WHITE, GREY = { 255, 255, 255 }, { 178, 168, 194 }
+local BACK, ROW, PICKED, ACCENT = { 23, 19, 31 }, { 36, 30, 48 }, { 74, 46, 54 }, { 217, 119, 87 }
+local THEIRS, MINE = { 51, 43, 69 }, { 184, 92, 61 }
+
+local function put(text, x, y, size, color, opts)
+    opts = opts or {}
+    opts.size, opts.color = size, color
+    UI.draw.text(text, x, y, opts)
+end
+
+-- The text in lines of at most `width`.
+local wrapped = {}
+local wrapped_count = 0
+local function lines_of(text, size, width)
+    local key = size .. ":" .. width .. ":" .. text
+    if wrapped[key] == nil then
+        local lines, line = {}, ""
+        for word in string.gmatch(text, "%S+") do
+            local longer = line == "" and word or line .. " " .. word
+            if line ~= "" and UI.draw.measure(longer, size) > width then
+                table.insert(lines, line)
+                line = word
+            else
+                line = longer
+            end
+        end
+        table.insert(lines, line)
+        if wrapped_count > 200 then
+            wrapped, wrapped_count = {}, 0
+        end
+        wrapped[key], wrapped_count = lines, wrapped_count + 1
+    end
+    return wrapped[key]
+end
+
+local function draw_agent(agent, x, y, u)
+    local status, left = status_of(agent), x + 52 * u
+    UI.image(agent.contact.icon, x, y, 40 * u, 40 * u)
+    put(agent.contact.name, left, y + 1 * u, 16 * u, WHITE, { face = "bold", max_width = 230 * u })
+    UI.draw.shape("circle", left, y + 25 * u, 9 * u, 9 * u, status[2])
+    put(status[1], left + 14 * u, y + 21 * u, 13 * u, GREY)
+end
+
+local function draw_row(x, y, w, h, u, selected)
+    if selected then
+        UI.draw.round_rect(x - 2 * u, y - 2 * u, w + 4 * u, h + 4 * u, 12 * u, ACCENT)
+    end
+    UI.draw.round_rect(x, y, w, h, 10 * u, selected and PICKED or ROW)
+end
+
+-- The first row to draw, so that the selected one is among the `room` shown.
+local function first_row(room)
+    return math.max(app.selected - room + 1, 1)
+end
+
+local function draw_list(x, top, w, bottom, u)
+    put("Angelia", x, top, 26 * u, WHITE, { face = "bold" })
+    put(#agents == 1 and "1 agent" or #agents .. " agents", x, top + 32 * u, 14 * u, GREY)
+    local y, step = top + 62 * u, 66 * u
+    if #agents == 0 then
+        put("No agent is open.", x, y, 15 * u, GREY)
+    end
+    local room = math.max(math.floor((bottom - y) / step), 1)
+    local first = first_row(room)
+    for i = first, math.min(first + room - 1, #agents) do
+        draw_row(x, y, w, 58 * u, u, i == app.selected)
+        draw_agent(agents[i], x + 9 * u, y + 9 * u, u)
+        y = y + step
+    end
+end
+
+local function draw_talk(agent, x, top, w, bottom, u)
+    draw_agent(agent, x, top, u)
+    -- What can be picked, from the bottom.
+    local rows, step = app_rows(), 38 * u
+    local room = math.min(#rows, 5)
+    local first = first_row(room)
+    local y = bottom - room * step
+    local talk_top, talk_bottom = top + 52 * u, y - 8 * u
+    for i = first, first + room - 1 do
+        draw_row(x, y, w, 32 * u, u, i == app.selected)
+        put(rows[i][1], x + 12 * u, y + 7 * u, 14 * u, WHITE, { max_width = w - 24 * u })
+        y = y + step
+    end
+    -- The conversation, from its last text up, while it fits.
+    local contact = contacts[agent.contact.id]
+    local talk = contact and contact.handle:get_thread() or {}
+    y = talk_bottom
+    for i = #talk, 1, -1 do
+        local text, mine = talk[i].text, talk[i].from == "player"
+        if not (mine and text == contact.open_reply) then
+            local lines, wide = lines_of(text, 14 * u, w * 0.72), 0
+            local h = #lines * 18 * u + 14 * u
+            local letters = #string.gsub(text, "%s", "")
+            if y - h < talk_top or UI.draw.count() + letters + 7 > UI.draw.GAME.max_per_frame - LAST_SPRITES then
+                return
+            end
+            for _, line in ipairs(lines) do
+                wide = math.max(wide, UI.draw.measure(line, 14 * u))
+            end
+            wide, y = wide + 22 * u, y - h
+            local left = mine and x + w - wide or x
+            UI.draw.round_rect(left, y, wide, h, 12 * u, mine and MINE or THEIRS)
+            for n, line in ipairs(lines) do
+                put(line, left + 11 * u, y + (n - 1) * 18 * u + 6 * u, 14 * u, WHITE)
+            end
+            y = y - 7 * u
+        end
+    end
+end
+
+local function draw_app()
+    if not app.open or typing ~= nil then
+        return
+    end
+    local x, y, w, h = vise.gameui.phone.screen_rect()
+    if type(x) ~= "number" or type(h) ~= "number" then
+        return
+    end
+    x, y, w, h = x * UI.draw.width(), y * UI.draw.height(), w * UI.draw.width(), h * UI.draw.height()
+    local u = w / 336 -- the phone is 336 units wide on a 16:9 screen
+    UI.draw.round_rect(x, y, w, h, 22 * u, BACK)
+    local left, inside, bottom = x + 14 * u, w - 28 * u, y + h - 30 * u
+    local agent = app.agent and agent_of(app.agent)
+    if agent == nil then
+        draw_list(left, y + 18 * u, inside, bottom, u)
+    else
+        draw_talk(agent, left, y + 18 * u, inside, bottom, u)
+    end
+    put("Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
+end
+
+UI.hud(draw_app)
+
+local since_poll = 0
+vise.on_tick(function(dt)
+    run_keyboard(dt)
+    run_app(dt)
+    since_poll = since_poll + dt
+    if since_poll >= POLL_SECONDS then
+        since_poll = 0
+        read_inbox()
+        keep_tile()
+    end
+end)
+
+vise.log("angelia: ready")

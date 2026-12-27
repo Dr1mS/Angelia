@@ -1,0 +1,669 @@
+"""Relay between Diaulos and the GTA 6 phone.
+
+An agent writes to `ext:gta` through Diaulos. The relay shows its message as a text on the
+in-game phone and sends the reply back to the agent.
+
+    python relay.py
+
+It finds the game in the settings of Tequila Launcher and copies the mod there. With
+another launcher, give the folder where VISE is installed: python relay.py "C:/.../folder".
+
+It talks to the mod through two files in VISE's `scripts` folder: it writes
+`angelia_inbox.luau`, which VISE hot-reloads, and reads `.data/angelia.json`, which VISE
+saves for the mod. No port is opened.
+
+Python 3.8 or later, standard library only.
+"""
+import argparse
+import ctypes
+import glob
+import hashlib
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+ADDRESS = "ext:gta"
+MAX_CHOICES = 7    # the phone shows 8 replies, and the last one is the open reply
+MAX_LABEL = 63     # bytes, a limit of VISE
+MAX_TEXT = 240     # bytes, a limit of VISE
+MAX_PARTS = 6      # texts per message: a longer one is cut
+MAX_INBOX = 20     # messages handed to the game at once, the others follow
+OPEN_REPLY = "Something else..."
+OPEN_REPLY_MAX = 200  # bytes
+WRITE = "to:"      # starts the key of a text the player writes first
+CHOICE_RE = re.compile(r"^\s*(\d{1,2})\s*[).:]\s+(\S.*?)\s*$")
+AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "vibe": "Vibe"}
+
+
+# ---------------------------------------------------------------- text
+
+def shorten(text, size, end="…"):
+    """The text within `size` bytes, without breaking a character."""
+    if len(text.encode("utf-8")) <= size:
+        return text
+    room = size - len(end.encode("utf-8"))
+    return text.encode("utf-8")[:room].decode("utf-8", "ignore").rstrip() + end
+
+
+def parse_message(body):
+    """(text, choices): the choices are the lines "1) ... 2) ..." that end a question.
+
+    A numbered list with no "?" or "choices" before it is plain text: a report must not
+    turn into a question.
+    """
+    lines = [line.rstrip() for line in body.strip().splitlines()]
+    choices, i = [], len(lines)
+    while i > 0:
+        found = CHOICE_RE.match(lines[i - 1])
+        if found:
+            choices.insert(0, (int(found.group(1)), found.group(2)))
+        elif lines[i - 1].strip():
+            break
+        i -= 1
+    text = "\n".join(lines[:i]).strip()
+    in_order = [n for n, _ in choices] == list(range(1, len(choices) + 1))
+    question = "?" in text or re.search(r"\b(choices|choix)\b", text, re.IGNORECASE)
+    if len(choices) < 2 or not in_order or not question:
+        return body.strip(), []
+    return text, [label for _, label in choices]
+
+
+def split_texts(text):
+    """The text in parts of at most MAX_TEXT bytes, cut between words."""
+    parts, current = [], ""
+    for word in text.split():
+        word = shorten(word, MAX_TEXT)
+        longer = (current + " " + word).strip()
+        if len(longer.encode("utf-8")) > MAX_TEXT:
+            parts.append(current)
+            current = word
+        else:
+            current = longer
+    if current:
+        parts.append(current)
+    if len(parts) > MAX_PARTS:
+        parts = parts[:MAX_PARTS]
+        parts[-1] = shorten(parts[-1], MAX_TEXT - 4, "") + " …"
+    return parts
+
+
+def contact_names(senders, chosen):
+    """{address: name}. "Claude" for a session alone, "Claude · folder" when there are several.
+
+    `senders` maps the addresses to their project folder, or "" when it is unknown.
+    """
+    names = {}
+    for address, folder in senders.items():
+        kind, _, session = address.partition(":")
+        if kind == "remote":  # remote:<machine>/<address>
+            folder, _, inner = session.partition("/")
+            kind, _, session = inner.partition(":")
+        label = AGENTS.get(kind)
+        same = [a for a in senders if a != address and a.partition(":")[0] == kind]
+        session = session.replace("_", " ") or address
+        if address in chosen:
+            name = chosen[address]
+        elif label is None:
+            name = session
+        elif not same and not address.startswith("remote:"):
+            name = label
+        else:
+            name = f"{label} · {folder or session}"
+            if name in names.values():  # two sessions in one folder
+                name = f"{label} · {session}"
+        names[address] = shorten(name, 48)
+    return names
+
+
+def agent_kind(address):
+    """claude, codex, agy, vibe or ext, on this machine or another."""
+    if address.startswith("remote:"):  # remote:<machine>/<address>
+        address = address.partition("/")[2]
+    return address.partition(":")[0]
+
+
+def contact_id(address):
+    return "angelia_" + hashlib.sha256(address.encode("utf-8")).hexdigest()[:12]
+
+
+def for_game(msg, name="", icon=""):
+    """A Diaulos message in the form angelia.luau expects, and its full choices."""
+    text, choices = parse_message(msg["body"])
+    if len(choices) > MAX_CHOICES:
+        raise ValueError(f"The phone shows at most {MAX_CHOICES} choices, and your message has "
+                         f"{len(choices)}. Ask again with fewer choices.")
+    labels = [shorten(f"{i}) {c}", MAX_LABEL) for i, c in enumerate(choices, 1)]
+    if any(label.endswith("…") for label in labels):  # a cut choice is readable in the text
+        text += " " + " ".join(f"{i}) {c}" for i, c in enumerate(choices, 1))
+    contact = {"id": contact_id(msg["from"]),
+               "name": name or msg["from"], "subtitle": "Angelia", "icon": icon}
+    return {"id": msg["id"], "contact": contact, "texts": split_texts(text) or ["…"],
+            "choices": labels, "open_reply": OPEN_REPLY}, choices
+
+
+def to_lua(value):
+    """A Python value as a Luau literal. Nothing in a message can leave its string."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        out = []
+        for byte in value.encode("utf-8"):
+            plain = 32 <= byte < 127 and byte not in b'"\\'
+            out.append(chr(byte) if plain else f"\\{byte:03d}")
+        return '"' + "".join(out) + '"'
+    if isinstance(value, (list, tuple)):
+        return "{" + ",".join(to_lua(v) for v in value) + "}"
+    if isinstance(value, dict):
+        return "{" + ",".join(f"[{to_lua(str(k))}]={to_lua(v)}" for k, v in value.items()) + "}"
+    raise TypeError(type(value).__name__)
+
+
+def keyboard_layout():
+    """What the digit and punctuation keys type on this PC: {key: [plain, shifted]}.
+
+    The in-game keyboard only knows the US layout. Letters need nothing: Windows already
+    names their keys after the layout.
+    """
+    if os.name != "nt":
+        return {}
+    codes = {str(d): 0x30 + d for d in range(10)}
+    codes.update({",": 0xBC, "-": 0xBD, ".": 0xBE, "'": 0xDE})
+    user32 = ctypes.WinDLL("user32")
+    user32.GetKeyboardLayout.restype = ctypes.c_void_p
+    user32.ToUnicodeEx.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_char_p, ctypes.c_wchar_p,
+                                   ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    layout, keys = user32.GetKeyboardLayout(0), {}
+    for key, code in codes.items():
+        pair = []
+        for shift in (0, 0x80):
+            state = bytearray(256)
+            state[0x10] = shift
+            out = ctypes.create_unicode_buffer(8)
+            # 4: leave the keyboard state of Windows alone. 1: one character, not a dead key.
+            one = user32.ToUnicodeEx(code, 0, bytes(state), out, 8, 4, layout) == 1
+            pair.append(out.value if one and out.value.isprintable() else "")
+        keys[key] = pair
+    return keys
+
+
+# ---------------------------------------------------------------- the game
+
+INBOX = """-- Written by the Angelia relay. Do not edit: this file gets replaced.
+local inbox = %s
+vise.exports.provide("angelia.inbox", function(seen)
+    if seen ~= inbox.number then
+        return inbox
+    end
+    return nil
+end)
+"""
+
+
+class Game:
+    """VISE's `scripts` folder, as the relay sees it."""
+
+    def __init__(self, scripts, icons, keys=None, window=False):
+        self.inbox = os.path.join(scripts, "angelia_inbox.luau")
+        self.saved = os.path.join(scripts, ".data", "angelia.json")
+        self.icons, self.keys, self.window = icons, keys or {}, window
+        self.number = None
+        self._stamp, self._state = None, {}
+
+    def write(self, inbox):
+        number = uuid.uuid4().hex[:12]
+        # The game only loads .luau files: it never sees the temporary one.
+        with open(self.inbox + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+            f.write(INBOX % to_lua({"number": number, "keys": self.keys, "window": self.window,
+                                    "app_icon": self.icons.get("app") or self.icons["default"], **inbox}))
+        os.replace(self.inbox + ".tmp", self.inbox)
+        self.number = number
+
+    def read(self):
+        """What the mod published last, or {} when it has not written anything yet."""
+        try:
+            info = os.stat(self.saved)
+            if (info.st_mtime_ns, info.st_size) != self._stamp:
+                with open(self.saved, encoding="utf-8") as f:
+                    saved = json.load(f)
+                # VISE saves an empty storage as a list.
+                self._state = saved.get("state") or {} if isinstance(saved, dict) else {}
+                self._stamp = (info.st_mtime_ns, info.st_size)
+        except (OSError, ValueError):
+            pass  # VISE is replacing the file: the next round reads it
+        return self._state
+
+    def icon(self, address):
+        return self.icons.get(agent_kind(address)) or self.icons["default"]
+
+
+# ---------------------------------------------------------------- open reply
+
+class ReplyWindow:
+    """reply_window.py, in a program of its own."""
+
+    def __init__(self, ask):
+        self.program = subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "reply_window.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.program.stdin.write(json.dumps(ask).encode("utf-8"))
+        self.program.stdin.close()
+
+    def text(self):
+        """None while it is open, then what was typed: "" when the player gave up."""
+        if self.program.poll() is None:
+            return None
+        try:
+            return json.loads(self.program.stdout.read().decode("utf-8"))["text"]
+        except (ValueError, KeyError):
+            return ""  # it crashed, and its error is in the terminal
+
+    def close(self):
+        if self.program.poll() is None:
+            self.program.terminate()
+
+
+def can_open_windows():
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        return False
+    return os.name == "nt"
+
+
+# ---------------------------------------------------------------- Diaulos
+
+class Diaulos:
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.incoming = queue.Queue()
+        self.watcher = None
+
+    def listen(self):
+        self.watcher = subprocess.Popen(
+            [sys.executable, "-u", self.bridge, "watch", ADDRESS, "--json"],
+            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, encoding="utf-8")
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.watcher.stdout:
+            try:
+                self.incoming.put(json.loads(line))
+            except ValueError:
+                print("skipped a line from Diaulos that is not JSON", flush=True)
+
+    def alive(self):
+        return self.watcher is not None and self.watcher.poll() is None
+
+    def send(self, to, body):
+        """True when Diaulos took the message."""
+        done = subprocess.run([sys.executable, self.bridge, "send", to, "-", "--from", ADDRESS],
+                              input=body, encoding="utf-8", capture_output=True, timeout=60)
+        if done.returncode:
+            print(f"reply to {to} not delivered: {done.stderr.strip()}", flush=True)
+        return done.returncode == 0
+
+    def sessions(self):
+        """{address: (project folder, how it wakes)} of the sessions Diaulos can reach."""
+        done = subprocess.run([sys.executable, self.bridge, "list"], encoding="utf-8",
+                              capture_output=True, timeout=60)
+        # address  "title, for some"  folder  how it wakes
+        rows = [line.split("  ") for line in done.stdout.splitlines()]
+        return {row[0]: (re.split(r"[\\/]", row[-2].rstrip("\\/"))[-1], row[-1]) for row in rows if len(row) > 2}
+
+    def stop(self):
+        if self.alive():
+            self.watcher.terminate()
+
+
+def claude_status():
+    """{name: "busy" or "idle"} of the Claude Code sessions on this PC."""
+    folder = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"))
+    found = {}
+    for path in glob.glob(os.path.join(glob.escape(folder), "sessions", "*.json")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                session = json.load(f)
+            found[plain_name(session["name"])] = "busy" if session.get("status") == "busy" else "idle"
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # it has just closed, or has no name
+    return found
+
+
+def plain_name(name):
+    """A session's name as its Diaulos address may write it."""
+    return re.sub(r"\W+", "_", name).strip("_").lower()
+
+
+def in_background(work):
+    threading.Thread(target=work, daemon=True).start()
+
+
+# ---------------------------------------------------------------- relay
+
+class Relay:
+    """Keeps unfinished work on disk: Diaulos hands a message over only once."""
+
+    def __init__(self, diaulos, game, path, names=None):
+        self.diaulos, self.game, self.path = diaulos, game, path
+        self.chosen, self.senders = names or {}, {}
+        self.open_window = ReplyWindow
+        self.window = None  # (message id, request, its window)
+        self.typed = {}  # message id, or "to:<contact id>" -> {request, text}, until the game has it
+        self.sessions = {}  # what Diaulos listed last
+        self.listed_sessions = self.sessions  # the one self.agents comes from
+        self.agents = []  # what the app lists
+        self.listed = None  # when the last list was asked for
+        self.background, self.status = in_background, claude_status
+        # "taken": the texts written from the app that are sent, until the game forgets them.
+        self.state = {"messages": [], "replies": [], "taken": []}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.state.update(json.load(f))
+        self.changed = True
+
+    def save(self):
+        with open(self.path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(self.state, f, ensure_ascii=False, indent=1)
+        os.replace(self.path + ".tmp", self.path)
+        self.changed = True
+
+    def inbox(self):
+        messages = self.state["messages"][:MAX_INBOX]
+        waiting = [m["from"] for m in messages]
+        if any(address not in self.senders for address in waiting):
+            # Forget the closed sessions: one that was renamed must not count twice.
+            folders = {a: folder for a, (folder, _) in self.diaulos.sessions().items()}
+            known = {a: f for a, f in self.senders.items() if a in folders or a in waiting}
+            self.senders = {**known, **{a: folders.get(a, "") for a in waiting}}
+        names = contact_names(self.senders, self.chosen)
+        return {"messages": [for_game(m, names[m["from"]], self.game.icon(m["from"]))[0] for m in messages],
+                "agents": [{"contact": agent["contact"], "status": agent["status"]} for agent in self.agents],
+                "typed": self.typed, "taken": self.state["taken"]}
+
+    def look(self):
+        """Keep the app's list of agents: often while it is open, now and then otherwise."""
+        is_open = self.game.read().get("app") is True
+        every = 5 if is_open else 60
+        if self.listed is None or time.monotonic() - self.listed > every:
+            self.listed = time.monotonic()
+            self.background(self.list_sessions)
+        if not is_open and self.sessions is self.listed_sessions:
+            return
+        self.listed_sessions = self.sessions
+        # Our own address is no agent, and a paired machine is only reached through a session.
+        reached = {a: s for a, s in self.sessions.items()
+                   if a != ADDRESS and (not a.startswith("remote:") or "/" in a)}
+        names = contact_names({a: folder for a, (folder, _) in reached.items()}, self.chosen)
+        status = self.status() if reached else {}
+        agents = []
+        for address, (_, how) in reached.items():
+            kind, _, session = address.partition(":")
+            known = status.get(plain_name(session)) if kind == "claude" else None
+            agents.append({"address": address, "status": known or ("asleep" if "no process" in how else "idle"),
+                           "contact": {"id": contact_id(address), "name": names[address], "subtitle": "Angelia",
+                                       "icon": self.game.icon(address)}})
+        # Each change makes VISE load the inbox again: follow the work of the agents only
+        # when the player is looking.
+        if agents != self.agents and (is_open or self.who(agents) != self.who(self.agents)):
+            self.agents = agents
+            self.changed = True
+
+    @staticmethod
+    def who(agents):
+        return [agent["contact"] for agent in agents]
+
+    def list_sessions(self):
+        self.sessions = self.diaulos.sessions()
+
+    def agent(self, key):
+        """The agent a "to:<contact id>" key names, or None."""
+        wanted = key.split(":")[1]
+        return next((a for a in self.agents if a["contact"]["id"] == wanted), None)
+
+    def ask(self):
+        """Open the window of an open reply, and hand its text to the game."""
+        # VISE saves an empty table as a list.
+        asking = self.game.read().get("asking") or {}
+        if self.window:
+            number, request, window = self.window
+            text = window.text()
+            wanted = asking.get(number) == request
+            if text is None and wanted:
+                return
+            window.close()
+            self.window = None
+            if wanted:
+                self.typed[number] = {"request": request, "text": text}
+                self.changed = True
+            return
+        for number in list(self.typed):
+            if asking.get(number) != self.typed[number]["request"]:
+                del self.typed[number]
+                self.changed = True
+        for number, request in asking.items():
+            about = None if number in self.typed else self.about(number)
+            if about:
+                name, address, question = about
+                icon = os.path.join(os.path.dirname(self.game.inbox), self.game.icon(address))
+                self.window = number, int(request), self.open_window({
+                    "name": name, "question": question, "icon": icon, "max": OPEN_REPLY_MAX})
+                return
+
+    def about(self, key):
+        """(name, address, question) of what the player answers, or None."""
+        if key.startswith(WRITE):
+            agent = self.agent(key)
+            return agent and (agent["contact"]["name"], agent["address"], "Write a message")
+        for msg in self.state["messages"]:
+            if msg["id"] == key:
+                name = contact_names({msg["from"]: "", **self.senders}, self.chosen)[msg["from"]]
+                return name, msg["from"], for_game(msg)[0]["texts"][-1]
+        return None
+
+    def receive(self):
+        while True:
+            try:
+                msg = self.diaulos.incoming.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                for_game(msg)
+            except ValueError as e:
+                self.diaulos.send(msg["from"], str(e))
+                continue
+            print(f"message from {msg['from']}", flush=True)
+            self.state["messages"].append({k: msg[k] for k in ("id", "from", "body")})
+            self.save()
+
+    def collect(self):
+        """Take out what the game is done with: a text shown, a question answered."""
+        state = self.game.read()
+        # VISE saves an empty table as a list.
+        results, answers = state.get("results") or {}, state.get("answers") or {}
+        for msg in list(self.state["messages"]):
+            choices = for_game(msg)[1]
+            answer = answers.get(msg["id"])
+            head = f"Reply from the GTA 6 phone to your message {msg['id']}: "
+            if isinstance(answer, str):
+                body = head + answer
+            elif answer is not None:
+                body = head + f"{int(answer)}) {choices[int(answer) - 1]}"
+            elif results.get(msg["id"]) == "refused":
+                body = "The in-game phone refused your message."
+            elif results.get(msg["id"]) == "ok" and not choices:
+                body = None
+            else:
+                continue
+            self.state["messages"].remove(msg)
+            if body:
+                self.state["replies"].append({"to": msg["from"], "message": msg["id"], "body": body})
+            self.save()
+
+        self.collect_first(answers)
+
+    def collect_first(self, answers):
+        """Take the texts the player wrote first, from the app."""
+        written = {key: text for key, text in answers.items() if key.startswith(WRITE)}
+        taken = [key for key in self.state["taken"] if key in written]
+        for key, text in written.items():
+            agent = self.agent(key)
+            if key not in taken and agent:
+                taken.append(key)
+                self.state["replies"].append({"to": agent["address"], "message": uuid.uuid4().hex[:12],
+                                              "body": f"Message from the GTA 6 phone: {text}"})
+        if taken != self.state["taken"]:
+            self.state["taken"] = taken
+            self.save()
+
+    def deliver(self):
+        while self.state["replies"]:
+            reply = self.state["replies"][0]
+            sent = self.diaulos.send(reply["to"], reply["body"])
+            self.state["replies"].pop(0)
+            if sent:
+                print(f"reply delivered to {reply['to']}", flush=True)
+            else:
+                self.state["messages"].append({
+                    "id": reply["message"] + "-failed", "from": reply["to"],
+                    "body": "Your reply was not delivered: this session is closed."})
+            self.save()
+
+    def step(self):
+        """One round. True when the game has read the latest inbox."""
+        self.receive()
+        self.look()
+        self.collect()
+        self.deliver()
+        self.ask()
+        if self.changed:
+            self.game.write(self.inbox())
+            self.changed = False
+        return self.game.read().get("inbox") == self.game.number
+
+
+# ---------------------------------------------------------------- setup
+
+def find_diaulos(chosen):
+    """The bridge.py of Diaulos's installer, or else of its Claude Code plugin."""
+    installed = os.path.join(os.path.expanduser(os.environ.get("AGENT_BRIDGE_HOME", "~/.agent-bridge")), "bridge.py")
+    if chosen or os.path.isfile(installed):
+        found = [chosen or installed]
+    else:
+        claude = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"))
+        found = glob.glob(os.path.join(claude, "plugins", "cache", "*", "diaulos", "*", "bridge", "bridge.py"))
+    if not found or not os.path.isfile(found[0]):
+        sys.exit("Diaulos not found. Install it (https://github.com/Dr1mS/Diaulos), "
+                 "or give the path of its bridge.py with --diaulos.")
+    return max(found, key=os.path.getmtime)
+
+
+def find_game(chosen):
+    """The folder where VISE is installed: the one given, or else Tequila Launcher's."""
+    folder = chosen
+    if not folder:
+        settings = os.path.join(os.environ.get("APPDATA", ""), "app.tequila.launcher", "launcher-config.json")
+        try:
+            with open(settings, encoding="utf-8-sig") as f:
+                folder = os.path.dirname(json.load(f)["paths"]["larpExe"])
+        except (OSError, ValueError, KeyError, TypeError):
+            sys.exit("Game not found. Give the folder where VISE is installed: python relay.py \"C:/.../folder\"")
+    if not os.path.isfile(os.path.join(folder, "plugins", "vise-luau.asi")):
+        sys.exit(f"VISE is not installed in {folder}. Install it with the game closed: "
+                 "https://github.com/letilav0/VISE#install-30-seconds")
+    return folder
+
+
+def install_file(source, target):
+    """Copy a file when it is missing or has changed. True if copied."""
+    with open(source, "rb") as f:
+        wanted = f.read()
+    if os.path.isfile(target):
+        with open(target, "rb") as f:
+            if f.read() == wanted:
+                return False
+    with open(target + ".tmp", "wb") as f:
+        f.write(wanted)
+    os.replace(target + ".tmp", target)
+    return True
+
+
+def install_mod(source, scripts):
+    """Copy the mod into the game. Returns {kind of agent: icon file there}.
+
+    VISE never reads a picture again: the name changes with the picture.
+    """
+    os.makedirs(scripts, exist_ok=True)
+    icons = {}
+    for picture in glob.glob(os.path.join(glob.escape(source), "icons", "*.png")):
+        kind = os.path.splitext(os.path.basename(picture))[0]
+        with open(picture, "rb") as f:
+            icons[kind] = f"angelia_{kind}_{hashlib.sha256(f.read()).hexdigest()[:8]}.png"
+        install_file(picture, os.path.join(scripts, icons[kind]))
+    for old in glob.glob(os.path.join(glob.escape(scripts), "angelia*.png")):
+        if os.path.basename(old) not in icons.values():
+            os.remove(old)
+    if install_file(os.path.join(source, "angelia.luau"), os.path.join(scripts, "angelia.luau")):
+        print(f"mod copied to {scripts}", flush=True)
+    return icons
+
+
+def chosen_name(text):
+    address, equals, name = text.rpartition("=")
+    if not equals or not address or not name.strip():
+        raise argparse.ArgumentTypeError("expected ADDRESS=NAME, such as claude:my_session=Boss")
+    return address, name.strip()
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    here = os.path.dirname(os.path.abspath(__file__))
+    options = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    options.add_argument("folder", nargs="?", help="where VISE is installed (default: Tequila Launcher's folder)")
+    options.add_argument("--diaulos", help="the bridge.py of Diaulos (found by default)")
+    options.add_argument("--state", default=os.path.join(here, "state.json"), help="where to keep unfinished work")
+    options.add_argument("--name", action="append", default=[], type=chosen_name, metavar="ADDRESS=NAME",
+                         help="the contact name of a session (can be repeated)")
+    args = options.parse_args()
+
+    scripts = os.path.join(find_game(args.folder), "scripts")
+    diaulos = Diaulos(find_diaulos(args.diaulos))
+    icons = install_mod(os.path.join(here, "..", "game"), scripts)
+    relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows()), args.state, dict(args.name))
+    diaulos.listen()
+    print(f"Relay ready. Agents write to {ADDRESS}.", flush=True)
+    linked, last = None, time.monotonic()
+    try:
+        while diaulos.alive():
+            try:
+                read = relay.step()
+            except PermissionError:
+                read = False  # VISE is reading the inbox: the next round writes it again
+            if read:
+                last = time.monotonic()
+                if not linked:
+                    print("game linked", flush=True)
+                linked = True
+            elif linked is not False and time.monotonic() - last > 10:
+                print("waiting for the game: load a save", flush=True)
+                linked = False
+            time.sleep(0.25)
+        sys.exit(f"Diaulos stopped. Another relay may already be watching {ADDRESS}.")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if relay.window:
+            relay.window[2].close()
+        diaulos.stop()
+
+
+if __name__ == "__main__":
+    main()
