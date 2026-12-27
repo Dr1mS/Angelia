@@ -137,9 +137,16 @@ A message without numbered choices arrives as a plain text, handy for "I'm done"
 ### The pets
 
 Claude Code, Codex and Antigravity each have a pet, from
-[Paros](https://github.com/Dr1mS/Paros). It looks up while the agent works, with the tool in use above its
-head ("Edit · relay.py", "Bash · Run the tests"), waves when it has a question for you, jumps
-when the turn is over, and sleeps when the session is closed.
+[Paros](https://github.com/Dr1mS/Paros). It looks up while the agent works, with the tool in
+use above its head ("Edit · relay.py", "Bash · Run the tests"), waves when it has a question
+for you, jumps when the turn is over, and sleeps when the session is closed.
+
+![The app with three agents at work, two conversations with their pet, and the settings](docs/pets-app.png)
+
+![Each pet at work, when it has just finished, at rest, asleep, and with a question](docs/pets-moods.png)
+
+These two pictures were drawn from the mod's own drawing code, outside of the game: in the
+game, the letters are those of GTA 6.
 
 They live in the app. To keep an eye on them while you play, open **Settings** at the bottom
 of the app and set **Pets on the screen** to "At work", "Always", or "For news": they then only
