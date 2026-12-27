@@ -5,9 +5,9 @@ a text with the possible answers. Pick one, or type your own, and the session go
 work. An Angelia app on the phone's home screen lists your agents, and lets you write to them
 first.
 
-[![Claude asks what to do next on the in-game phone, and the player answers from the beach](docs/demo.webp)](docs/demo.mp4)
+[![Claude asks what to do next on the in-game phone, and the player answers from the beach](docs/demo.webp)](https://cdn.jsdelivr.net/gh/Dr1mS/Angelia@main/docs/demo.mp4)
 
-[Watch the whole demo](docs/demo.mp4) (52 seconds). Claude, Codex and Antigravity were really
+[Watch the whole demo](https://cdn.jsdelivr.net/gh/Dr1mS/Angelia@main/docs/demo.mp4) (52 seconds). Claude, Codex and Antigravity were really
 there; the work they talk about was made up for the video. It was filmed with a VISE 1.1.0
 patched on our side for the two Messages problems listed in [Limits](#limits). The mod does
 not need that patch: with the official VISE, you get those two limits.
