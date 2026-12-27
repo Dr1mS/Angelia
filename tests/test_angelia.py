@@ -134,11 +134,17 @@ UI.draw = { GAME = { max_per_frame = 360 }, state = { screen_w = 2560, screen_h 
 UI.input = { held = function(action) return held == action end }
 function UI.busy() return screen ~= nil end
 function UI.keyboard(opts)
-    keyboard = { value = "", max = opts.max, shift = false, opts = opts }
+    keyboard = { value = "", max = opts.max, shift = false, opts = opts, rows = { {}, {}, {}, {}, {} } }
     function keyboard:open() self.opened = true; screen = self end
-    function keyboard:draw() UI.text(#self.value .. " / " .. self.max); UI.text(self.value) end
+    function keyboard:draw(on_top)
+        UI.text(#self.value .. " / " .. self.max); UI.text(self.value)
+        if on_top then UI.hints({}) end
+    end
     return keyboard
 end
+function UI.width() return UI.draw.width() end
+function UI.height() return UI.draw.height() end
+function UI.hints(list, right, top) hints = { #list, right or "game's place", top or "game's place" } end
 function require(name)
     if name == "ui_kit" then return UI end
     assert(name == "phone_comms")
@@ -212,7 +218,7 @@ function press(key)
     just = {}
 end
 function draw()
-    drawn = {}
+    drawn, drawing, sprites = {}, {}, 0
     keyboard:draw(true)
     return drawn
 end
@@ -553,6 +559,13 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('pick(1, 4) keyboard.opts.on_done("m1:2")')
         self.rounds()
         self.assertEqual([b.split(": ", 1)[1] for _, b in self.d.sent], ["m1:2"])
+
+    def test_keyboard_buttons_stay_off_the_game_ones(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 4) draw()")
+        # In the panel: 1920 x 1080 units, where the game writes its own from x 1755, y 920.
+        self.assertEqual(self.lua.value("hints"), [4, 1445, 811])
 
     def test_open_reply_given_up(self):
         for close in ("keyboard.opts.on_cancel()", 'keyboard.opts.on_done("  ")'):

@@ -308,6 +308,16 @@ local function run_keyboard(dt)
     end
 end
 
+-- The kit writes the keyboard's buttons at the bottom right of the screen, on top of the
+-- game's own ones while the phone is out. Write them in the panel instead, made a bit taller.
+local function keyboard_hints(rows)
+    local w, h = 10 * 88 + 9 * 10 + 80, 210 + rows * 70 -- the kit's panel
+    local right, bottom = (UI.width() + w) / 2, (UI.height() + h) / 2
+    UI.draw.rect(right - w, bottom, w, 40, { 32, 32, 44, 0.92 })
+    UI.hints({ { "accept", "Type" }, { "alt", "Delete" }, { "extra", "Done" }, { "back", "Cancel" } },
+        right - 40, bottom - 9)
+end
+
 local function open_keyboard(name, on_text, on_cancel)
     local function close(finish, text)
         typing = nil
@@ -356,8 +366,11 @@ local function open_keyboard(name, on_text, on_cancel)
         UI.text = function(text, ...)
             return write(text == wrong and (#value .. " / " .. self.max) or text, ...)
         end
-        local ok, err = pcall(draw, self, on_top)
+        local ok, err = pcall(draw, self, false)
         self.value, UI.text = value, write
+        if ok and on_top then
+            ok, err = pcall(keyboard_hints, #self.rows)
+        end
         if not ok then
             error(err, 0)
         end
