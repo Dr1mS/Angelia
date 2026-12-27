@@ -17,12 +17,12 @@ and back.
 
 Status: the first round trip worked in the game on December 27, 2026, on a single PC
 (Windows 11, Tequila 0.7.2 in native mode, GTA 6 1.0.2.1, VISE 1.1.0). It has not been tried
-anywhere else. Texts, replies and the reply window work in the game. The app is still being
-tested there: it opens and shows your agents, but drawing it on the phone itself has only
-passed the tests outside the game.
+anywhere else. Texts, replies, the reply window, banners and the app drawn on the phone all
+work in the game, with Claude Code, Codex and Antigravity.
 
 This is an unofficial fan project, not affiliated with or endorsed by Anthropic, Rockstar
-Games or Take-Two. The Claude contact picture is fan art of Claude Code's mascot.
+Games or Take-Two. The Claude contact picture is fan art of Claude Code's mascot. The
+pictures of the other agents are characters drawn for this mod, not their logos.
 
 ## Install
 
@@ -82,6 +82,9 @@ then restart the relay.
 - One question at a time per session. The next one waits for your reply.
 - Conversations sit at the bottom of the Messages list: VISE adds them after the game's own
   ([VISE issue 554](https://github.com/letilav0/VISE/issues/554)).
+- In the Messages app, two conversations of agents do not open one after the other: open one
+  of the game's own in between, or take the phone out again. This comes from VISE 1.1.0, not
+  from the mod. The Angelia app has no such limit: go from one agent to the next there.
 - The app takes the phone's screen while it is open. The game's own button hints stay in the
   corner. If no phone is found in the character's hand, the app shows as a panel on the left.
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
