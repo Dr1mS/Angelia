@@ -717,7 +717,7 @@ class RoundTrip(unittest.TestCase):
         self.lua.run("home.open = false")
         self.assertEqual(self.lua.value("screen_texts()"), [])  # off until it is chosen
         self.lua.run("home.open = true")
-        self.assertIn("At work", self.setting(1))
+        self.assertIn("At work", self.setting(1, times=2))
         self.assertTrue(self.lua.value("store.state.pets"))
         self.assertEqual(self.lua.value("screen_texts()"), [])  # not over the phone
         self.assertFalse(self.draws())
@@ -747,13 +747,31 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(self.lua.value("screen_texts()"), [])
         self.assertFalse(self.draws())
 
+    def test_pets_only_come_for_news(self):
+        state = {"code_dd": "busy"}
+        self.icons["claude"] = "angelia_claude_1.png"
+        self.r.status = lambda: state
+        self.doing["code_dd"] = "Edit · relay.py"
+        self.rounds()
+        self.lua.run("home.open = false")
+        self.assertEqual(self.lua.value("screen_texts()"), [])  # off until it is chosen
+        self.lua.run("home.open = true")
+        self.assertIn("For news", self.setting(1))
+        self.lua.run("home.open = false")
+        state["code_dd"] = "busy"
+        self.rounds()
+        self.assertFalse(self.draws())
+        state["code_dd"] = "idle"
+        self.rounds()
+        self.assertTrue(self.draws())  # the turn has just ended
+
     def test_pets_are_moved_with_the_arrows(self):
         self.icons["claude"] = "angelia_claude_1.png"
 
         def feet():
             self.lua.run("screen_texts()")  # the pet is drawn first, on the screen and not on the phone
             return self.lua.value("{ drawing[1][2], drawing[1][3] }")
-        self.setting(1)
+        self.setting(1, times=2)
         self.lua.run("home.open = false")
         x, y = feet()
         self.assertTrue(x > 1700 and y > 900)

@@ -142,7 +142,8 @@ head ("Edit · relay.py", "Bash · Run the tests"), waves when it has a question
 when the turn is over, and sleeps when the session is closed.
 
 They live in the app. To keep an eye on them while you play, open **Settings** at the bottom
-of the app and set **Pets on the screen** to "At work" or "Always". Up to three show at once.
+of the app and set **Pets on the screen** to "At work", "Always", or "For news": they then only
+come when they have a question or have just finished. Up to three show at once.
 They leave while the phone is out, during cutscenes and when the idle camera takes over.
 **Their place** picks a corner, and **Move them...** lets you put them anywhere with the
 arrows (D-pad on a controller).

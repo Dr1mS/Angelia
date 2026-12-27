@@ -173,7 +173,8 @@ end
 
 -- What the player chose in the app. The first value is the one of a new installation.
 local CHOICES = {
-    { key = "pets", label = "Pets on the screen", { "off", "Off" }, { "work", "At work" }, { "all", "Always" } },
+    { key = "pets", label = "Pets on the screen", { "off", "Off" }, { "news", "For news" }, { "work", "At work" },
+        { "all", "Always" } },
     { key = "place", label = "Their place", { "bottom right", "Bottom right" }, { "bottom left", "Bottom left" },
         { "top left", "Top left" }, { "top right", "Top right" }, { "own", "Your own" } },
     { key = "size", label = "Their size", { 1, "Medium" }, { 1.4, "Large" }, { 0.7, "Small" } },
@@ -1470,7 +1471,7 @@ local function pets_on_screen()
     end
     for _, agent in ipairs(agents) do
         local status = status_of(agent)
-        local wanted = status == STATUS.busy or cheering(agent) or status == STATUS.question and not player.busy
+        local wanted = status == STATUS.busy and settings.pets ~= "news" or cheering(agent) or status == STATUS.question and not player.busy
             or settings.pets == "all" and status == STATUS.idle or moved
         if wanted and #shown < PETS_ON_SCREEN and PETS[kind_of(agent)] ~= nil then
             table.insert(shown, agent)
