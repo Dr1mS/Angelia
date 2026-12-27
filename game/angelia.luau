@@ -18,6 +18,7 @@ local PhoneComms = require("phone_comms")
 local UI = require("ui_kit")
 
 local POLL_SECONDS = 0.5 -- time between two looks at the inbox
+local BANNER_SECONDS = 6 -- between two banners; the phone shows one for 4 seconds
 local ICON_TRIES = 20 -- the picture store is not ready on the first ticks
 local OPEN_REPLY = 0 -- reply number of "Something else..."
 local OPEN_REPLY_MAX = 200 -- bytes; the phone takes 240
@@ -151,6 +152,14 @@ local saved = vise.storage.get("state")
 if type(saved) == "table" and type(saved.answers) == "table" then
     for id, answer in pairs(saved.answers) do
         answers[id] = answer
+    end
+end
+
+-- What was announced before a reload of this file, or a restart of the game, comes back silently.
+local announced = {}
+if type(saved) == "table" and type(saved.results) == "table" then
+    for id, result in pairs(saved.results) do
+        announced[id] = result == "ok"
     end
 end
 
@@ -395,6 +404,21 @@ local function contact_for(spec)
     return contact
 end
 
+-- One banner at a time: when several leave the screen together, the game may keep some for good.
+local banners = {}
+local banner_wait = 0
+local function next_banner(dt)
+    banner_wait = math.max(banner_wait - dt, 0)
+    while banner_wait == 0 and #banners > 0 do
+        local banner = table.remove(banners, 1)
+        local message, contact = banner.message, banner.contact
+        if #message.choices == 0 or contact.question == message then -- not answered yet
+            contact.handle:notify(message.texts[1], { style = "sms" })
+            banner_wait = BANNER_SECONDS
+        end
+    end
+end
+
 -- message = { id, contact = { id, name, subtitle, icon }, texts, choices, open_reply }
 -- Returns "ok", "refused" (the phone does not take it), or nil when a question is already
 -- waiting in this conversation: the message then stays in the inbox.
@@ -408,8 +432,7 @@ local function show(message)
         return nil
     end
     for i, text in ipairs(message.texts) do
-        -- One banner per message: the texts after the first arrive silently.
-        local opts = { silent = i > 1 }
+        local opts = { silent = true } -- the banner has its own turn
         if asks and i == #message.texts then
             opts.replies = reply_options(message)
         end
@@ -420,6 +443,10 @@ local function show(message)
     end
     if asks then
         contact.question, contact.open_reply = message, message.open_reply
+    end
+    if not announced[message.id] then
+        announced[message.id] = true
+        table.insert(banners, { message = message, contact = contact })
     end
     return "ok"
 end
@@ -500,6 +527,7 @@ local function read_inbox()
         present[message.id] = true
     end
     results = keep(results, present)
+    announced = keep(announced, present)
     answers = keep(answers, present)
     asking = keep(asking, present)
     for _, key in ipairs(inbox.taken) do
@@ -958,6 +986,7 @@ vise.on_tick(function(dt)
         read_inbox()
         keep_tile()
     end
+    next_banner(dt)
 end)
 
 vise.on_unload(function()

@@ -101,7 +101,7 @@ vise = { log = function() end,
         if not provided[name] then error("no script provides '" .. name .. "'") end
         return provided[name](...)
     end } }
-phone = { contacts = {}, refuse = false }
+phone = { contacts = {}, banners = {}, refuse = false }
 UI = { ticks = 0, tick = function() UI.ticks = UI.ticks + 1 end, text = function(text) table.insert(drawn, text) end }
 UI.hud = function(f) hud = f end
 UI.draw = { GAME = { max_per_frame = 360 }, state = { screen_w = 2560, screen_h = 1440 },
@@ -141,7 +141,7 @@ function require(name)
             assert(#text <= 240, "text too long")
             table.insert(self.texts, text)
             table.insert(self.thread, { from = spec.name, text = text })
-            if not opts.silent then self.banners = self.banners + 1 end
+            assert(opts.silent)
             if opts.replies then
                 assert(#opts.replies <= 8)
                 for _, r in ipairs(opts.replies) do assert(#r.id <= 63 and #r.label <= 63) end
@@ -160,6 +160,12 @@ function require(name)
             return true
         end
         function c:get_thread() return self.thread end
+        function c:notify(text, opts)
+            assert(opts.style == "sms")
+            self.banners = self.banners + 1
+            table.insert(phone.banners, text)
+            return true
+        end
         phone.contacts[spec.id] = c
         table.insert(phone.contacts, c)
         return c
@@ -452,6 +458,29 @@ class RoundTrip(unittest.TestCase):
         self.lua.run(f'down = {{ [{relay.to_lua(key)}] = true, SHIFT = {relay.to_lua(shift)} }}\n'
                      f'keyboard.shift = {relay.to_lua(shift)}\n'
                      f'keyboard:type({relay.to_lua(key.lower())})\ndown = {{}}')
+
+    def test_banners_take_turns(self):
+        for i, sender in enumerate(("claude:code-dd", "codex:abc", "agy:abc")):
+            self.d.incoming.put(msg(f"m{i}", f"Hello {i}?\n1) Yes\n2) No", sender=sender))
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), 3)
+        self.assertEqual(self.lua.value("phone.banners"), ["Hello 0?"])
+        self.lua.run("pick(2, 1)")  # answered before its turn
+        self.rounds(20)
+        self.assertEqual(self.lua.value("phone.banners"), ["Hello 0?", "Hello 2?"])
+        for i in (3, 4):  # no question: they leave the inbox at once
+            self.d.incoming.put(msg(f"m{i}", f"Bye {i}", sender="codex:abc"))
+        self.rounds(30)
+        self.assertEqual(self.lua.value("phone.banners")[2:], ["Bye 3", "Bye 4"])
+
+    def test_no_second_banner_after_a_reload(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.vise.restart()
+        self.d.incoming.put(msg("m2", "New", sender="codex:abc"))
+        self.rounds(20)
+        self.assertEqual(self.texts(), ["The menu is done. How do I go on?"])
+        self.assertEqual(self.lua.value("phone.banners"), ["New"])
 
     def test_question_then_choice(self):
         self.d.incoming.put(msg("m1"))
