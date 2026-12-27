@@ -35,7 +35,9 @@ home = { open = true, launched = false }
 pictures = {}
 hud = nil
 drawn = {}
-glass = { shown = 3, live = {}, target = 0, hand = "phone" } -- the phone's screen: the picture 3 is the game's
+-- The phone's screen. As in the game, the number read back is always the game's own picture, never
+-- the one shown, and every picture made gets the same number.
+glass = { shown = 3, own = 3, live = {}, target = 0, hand = "phone" }
 queue = {} -- the phone's own presses, waiting for its screens
 buffer = { create = function() return {} end, readu32 = function(b, at) return b[at] end }
 natives = {
@@ -48,15 +50,15 @@ natives = {
     ["ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND"] = function() return nil end,
     ["ENTITY::GET_ENTITY_MODEL"] = function() return 99 end,
     ["GRAPHICS::_ALLOCATE_RENDER_TARGET"] = function(w, h)
-        local id = glass.live[8] and 9 or 8
-        glass.live[id] = true
-        return id
+        assert(not glass.live[8], "two pictures with one number")
+        glass.live[8] = true
+        return 8
     end,
     ["GRAPHICS::_DEALLOCATE_RENDER_TARGET"] = function(id)
         assert(glass.live[id] and glass.shown ~= id, "picture freed while shown")
         glass.live[id] = nil
     end,
-    ["HUD::_GET_ENTITY_RENDER_TARGET_ID"] = function() return glass.shown end,
+    ["HUD::_GET_ENTITY_RENDER_TARGET_ID"] = function() return glass.own end,
     ["GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY"] = function(phone, index, id) glass.shown = id return 1 end,
     ["HUD::SET_TEXT_RENDER_ID"] = function(id) glass.target = id end,
 }
@@ -756,7 +758,7 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("Angelia", self.lua.value("screen_texts()"))
         self.assertEqual(self.lua.value("glass.shown"), 8)
         self.lua.value("screen_texts()")
-        self.lua.run("glass.shown = 4")  # the game shows another screen of its own
+        self.lua.run("glass.own, glass.shown = 4, 4")  # the game shows another screen of its own
         self.lua.value("screen_texts()")
         self.assertEqual(self.lua.value("glass.shown"), 8)
         self.lua.run('press("BACKSPACE")')
@@ -792,6 +794,16 @@ class RoundTrip(unittest.TestCase):
         self.lua.value("screen_texts()")
         self.lua.run('press("BACKSPACE") for _ = 1, 20 do tick(0.01) end')
         self.assertEqual((self.lua.value("glass.shown"), self.lua.value("next(glass.live) == nil")), (3, True))
+
+    def test_app_gives_back_the_picture_the_game_had(self):
+        self.lua.run("glass.own, glass.shown = -1, -1")  # the phone comes out: no picture yet
+        self.open_app()
+        self.lua.value("screen_texts()")
+        self.lua.run("glass.own = 35")
+        self.lua.value("screen_texts()")
+        self.assertEqual(self.lua.value("glass.shown"), 8)
+        self.lua.run('press("BACKSPACE") glass.own = -1 for _ = 1, 20 do tick(0.01) end')
+        self.assertEqual((self.lua.value("glass.shown"), self.lua.value("next(glass.live) == nil")), (35, True))
 
     def test_app_without_a_phone_in_hand(self):
         self.open_app()

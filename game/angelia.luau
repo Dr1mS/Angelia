@@ -655,9 +655,11 @@ local function phone_in_hand()
     return nil
 end
 
-local function shown_on(phone)
+-- The picture the game itself gave the phone. It stays the answer while ours is on the phone, so
+-- it never tells whether ours is shown.
+local function game_picture(phone)
     local ok, id = native("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", phone, 0)
-    return ok and id or nil
+    return ok and type(id) == "number" and id >= 0 and id or nil
 end
 
 local function show_on(phone, id)
@@ -668,19 +670,18 @@ local function free_glass()
     if old_glass == nil then
         return
     end
-    -- The game's own picture is not ours to free.
-    if old_glass.id ~= old_glass.before then
-        native("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", old_glass.id)
-    end
+    native("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", old_glass.id)
     old_glass = nil
 end
 
 -- Gives the phone its own screen back. The game never does it by itself: without this, the
 -- phone shows the picture of its 3D model, a lock screen with a keypad.
 local function restore_glass()
-    if old_glass.before ~= nil and vise.native.handle_valid(old_glass.phone)
-        and shown_on(old_glass.phone) ~= old_glass.before then
-        show_on(old_glass.phone, old_glass.before)
+    if vise.native.handle_valid(old_glass.phone) then
+        old_glass.before = game_picture(old_glass.phone) or old_glass.before
+        if old_glass.before ~= nil then
+            show_on(old_glass.phone, old_glass.before)
+        end
     end
 end
 
@@ -693,8 +694,7 @@ local function leave_glass()
     old_glass, glass = glass, nil
     old_glass.ticks = GLASS_TICKS
     restore_glass()
-    vise.log("angelia: phone given back, picture " .. tostring(old_glass.before) .. ", it shows "
-        .. tostring(shown_on(old_glass.phone)))
+    vise.log("angelia: phone given back, picture " .. tostring(old_glass.before))
 end
 
 local function watch_old_glass()
@@ -704,7 +704,6 @@ local function watch_old_glass()
     restore_glass()
     old_glass.ticks = old_glass.ticks - 1
     if old_glass.ticks <= 0 then
-        vise.log("angelia: phone shows " .. tostring(shown_on(old_glass.phone)))
         free_glass()
     end
 end
@@ -718,17 +717,15 @@ local function draw_on_glass(paint)
     if phone == nil then
         return false
     end
-    if glass == nil then
+    if glass == nil and old_glass ~= nil and old_glass.phone == phone then
+        glass, old_glass = old_glass, nil -- opened again at once: the same picture
+    elseif glass == nil then
         local ok, id = native("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", GLASS_W, GLASS_H, GLASS_FORMAT, false)
         if not ok or type(id) ~= "number" or id < 0 then
             return false
         end
-        local before = shown_on(phone)
-        if old_glass ~= nil and before == old_glass.id then
-            before = old_glass.before -- opened again before the phone changed
-        end
-        glass = { id = id, phone = phone, before = before ~= -1 and before or nil }
-        vise.log("angelia: drawing on the phone, picture " .. id .. " in place of " .. tostring(before))
+        glass = { id = id, phone = phone, before = game_picture(phone) }
+        vise.log("angelia: drawing on the phone, picture " .. id .. " in place of " .. tostring(glass.before))
     end
     if not native("HUD::SET_TEXT_RENDER_ID", "i32->", glass.id) then
         return false
@@ -742,17 +739,9 @@ local function draw_on_glass(paint)
         leave_glass()
         error(err, 0)
     end
-    -- The game puts its own picture back when a screen of the phone opens.
-    local id = shown_on(phone)
-    if id == glass.id then
-        glass.settled = true
-    elseif id ~= nil then
-        if glass.settled and id ~= -1 then
-            glass.before, glass.settled = id, false
-            vise.log("angelia: the game shows picture " .. id)
-        end
-        show_on(phone, glass.id)
-    end
+    -- Every frame: the game may put its own picture back when a screen of the phone opens.
+    glass.before = game_picture(phone) or glass.before
+    show_on(phone, glass.id)
     return true
 end
 
