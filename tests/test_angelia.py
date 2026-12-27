@@ -722,6 +722,11 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(self.draws())
         self.lua.run("home.open = false")
         self.assertTrue(self.draws())
+        self.assertEqual(self.lua.value("screen_texts()"), [])  # the pet alone
+        self.assertGreaterEqual(self.lua.value("sprites"), 9)  # body, legs, arms and eyes
+        self.lua.run("home.open = true")
+        self.assertIn("Everywhere", self.setting(4))
+        self.lua.run("home.open = false")
         self.assertEqual(self.lua.value("screen_texts()"), ["Edit · relay.py", "Claude · Mnemos"])
         self.doing["code_dd"] = "Bash · Run the tests"  # followed with the app closed
         self.rounds()
@@ -752,7 +757,7 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('press("ENTER")')
         self.assertIn("Edit · relay.py", self.lua.value("screen_texts()"))
         self.lua.run('press("BACKSPACE") press("BACKSPACE")')
-        self.setting(4)
+        self.setting(4, times=2)
         self.open_app()
         self.assertNotIn("Edit · relay.py", self.lua.value("screen_texts()"))
 

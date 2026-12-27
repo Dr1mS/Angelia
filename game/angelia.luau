@@ -177,7 +177,7 @@ local CHOICES = {
     { key = "place", label = "Their place", { "right", "Right" }, { "bottom right", "Bottom right" },
         { "bottom left", "Bottom left" }, { "left", "Left" }, { "top left", "Top left" }, { "top right", "Top right" } },
     { key = "size", label = "Their size", { 1, "Medium" }, { 1.4, "Large" }, { 0.7, "Small" } },
-    { key = "doing", label = "Show what agents do", { true, "On" }, { false, "Off" } },
+    { key = "doing", label = "Show what agents do", { "app", "In the app" }, { "all", "Everywhere" }, { "off", "Off" } },
     { key = "quiet", label = "Quiet in missions", { true, "On" }, { false, "Off" } },
 }
 local settings = {}
@@ -1141,7 +1141,7 @@ end
 
 -- What an agent at work is doing, such as "Edit · relay.py", or nil.
 local function doing_of(agent)
-    local doing = settings.doing and status_of(agent) == STATUS.busy and agent.doing or ""
+    local doing = settings.doing ~= "off" and status_of(agent) == STATUS.busy and agent.doing or ""
     return doing ~= "" and doing or nil
 end
 
@@ -1432,9 +1432,10 @@ local function pets_on_screen()
 end
 
 local function draw_pets_on_screen()
-    local shown, s = pets_on_screen(), settings.size
-    local w, h, step = UI.draw.width(), UI.draw.height(), 128 * s
-    local x = string.find(settings.place, "left") and 130 * s or w - 130 * s
+    local shown, s, words = pets_on_screen(), settings.size, settings.doing == "all"
+    local w, h, step = UI.draw.width(), UI.draw.height(), (words and 128 or 84) * s
+    local side = 30 + (words and 110 or 40) * s
+    local x = string.find(settings.place, "left") and side or w - side
     local y = (h - #shown * step) / 2
     if string.find(settings.place, "top") then
         y = 40
@@ -1443,12 +1444,17 @@ local function draw_pets_on_screen()
     end
     for _, agent in ipairs(shown) do
         local pet, name = PETS[kind_of(agent)], agent.contact.name
-        if UI.draw.count() + #pet.body + #pet.legs + 14 + #name + #(doing_of(agent) or "") > UI.draw.GAME.max_per_frame then
+        local letters = words and #name + #(doing_of(agent) or "") or 0
+        if UI.draw.count() + #pet.body + #pet.legs + 14 + letters > UI.draw.GAME.max_per_frame then
             return -- no room left in this frame
         end
         y = y + step
-        draw_pet(agent, x, y - 26 * s, 4 * s, { size = 13 * s, width = 220 * s })
-        draw_tag({ name }, x, y, 12 * s, pet.color)
+        if words then
+            draw_pet(agent, x, y - 26 * s, 4 * s, { size = 13 * s, width = 200 * s })
+            draw_tag({ name }, x, y, 12 * s, pet.color)
+        else
+            draw_pet(agent, x, y, 4 * s)
+        end
     end
 end
 

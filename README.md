@@ -145,9 +145,10 @@ They live in the app. To keep an eye on them while you play, open **Settings** a
 of the app and set **Pets on the screen** to "At work" or "Always". Up to three show at once.
 They leave while the phone is out and during cutscenes.
 
-What is above a pet can end up in a stream or a video. It is only the name of the tool, with
-the name of the file or the short description the agent gave: never the command, the text it
-searches or the address it opens. To hide it, turn off **Show what agents do**.
+On the screen, a pet comes without a text. For its name and what it is doing, set **Show what
+agents do** to "Everywhere", or to "Off" to hide it in the app too. It only shows the name of
+the tool, with the name of the file or the short description the agent gave: never the
+command, the text it searches or the address it opens.
 
 ### During a mission
 
