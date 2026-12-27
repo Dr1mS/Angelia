@@ -88,8 +88,11 @@ Steps:
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    It adds itself to the settings of the agents, and keeps a copy of each settings file
    next to it, ending in .bak-agent-bridge.
-5. Angelia: ask me where to put it, then extract there the source code (zip) of
-   https://github.com/Dr1mS/Angelia/releases/latest
+5. Angelia: if I already have a copy, compare its files with the latest release, and keep
+   it if it is the same or newer. If not, ask me where to put it, then extract there, in a
+   new folder, the source code (zip) of https://github.com/Dr1mS/Angelia/releases/latest
+   Only one relay can run at a time: if relay.py is already running from another copy, ask
+   me to close its window before I start the new one.
 6. If I do not use Tequila Launcher, write the folder of step 2 in relay\game-folder.txt,
    next to relay.py, on one line.
 7. Tell me what you did and where the backups are. Then tell me how to play with it: the
