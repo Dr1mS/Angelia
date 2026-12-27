@@ -5,7 +5,16 @@ a text with the possible answers. Pick one, or type your own, and the session go
 work. An Angelia app on the phone's home screen lists your agents, and lets you write to them
 first.
 
-![Angelia](docs/banner.png)
+[![Claude asks what to do next on the in-game phone, and the player answers from the beach](docs/demo.webp)](docs/demo.mp4)
+
+[Watch the whole demo](docs/demo.mp4) (52 seconds). Claude, Codex and Antigravity were really
+there; the work they talk about was made up for the video. It was filmed with a VISE 1.1.0
+patched on our side for the two Messages problems listed in [Limits](#limits). The mod does
+not need that patch: with the official VISE, you get those two limits.
+
+| The answers in Messages | The Angelia app | A conversation in the app |
+| --- | --- | --- |
+| ![Three answers to pick from](docs/screenshots/02-claude-choices.jpg) | ![The three agents and what they are doing](docs/screenshots/05-angelia-app.jpg) | ![The texts and the replies](docs/screenshots/06-claude-thread.jpg) |
 
 ```
 Claude Code ── Diaulos ── relay.py ── VISE ── the in-game Messages app
