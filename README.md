@@ -182,6 +182,12 @@ To start over with empty conversations, before recording a video for example, st
 and start it with `python relay/relay.py --clear`. Only the agents' texts go: the game's own
 messages and your save are not touched.
 
+**Conversations come back with the game.** VISE forgets them when the game closes, so Angelia
+keeps the last 10 texts of the 8 newest conversations and gives them back at the next start.
+They stay on this PC, in `scripts/.data/angelia.json`, and `--clear` erases them. A conversation
+that ends with a text of the agent shows as unread again. With very long messages, fewer come
+back: VISE keeps 64 KB for each script.
+
 ## Limits
 
 - 7 choices per question plus the open reply, 63 bytes per choice, 6 texts of 240 bytes per

@@ -1520,9 +1520,138 @@ class RoundTrip(unittest.TestCase):
         self.lua.run("pick(1, 3)")
         self.vise.restart()
         self.vise.tick()
-        self.assertEqual(self.lua.value("#phone.contacts"), 0)
+        self.assertEqual(self.lua.value("phone.contacts[1].replies"), [])  # it is not asked again
         self.rounds()
         self.assertTrue(self.d.sent[0][1].endswith("3) Stop here"))
+
+    def talk(self, i=1):
+        return self.lua.value(f"(function() local t = {{}} for _, m in ipairs(phone.contacts[{i}].thread) do "
+                              "t[#t + 1] = (m.from == 'player' and '>' or '<') .. m.text end return t end)()")
+
+    def test_conversations_come_back_after_a_restart(self):
+        self.d.incoming.put(msg("m1", "Hello"))
+        self.d.incoming.put(msg("m2", "Which one?\n1) A\n2) B"))
+        self.d.incoming.put(msg("m3", "Hi", sender="codex:abc"))
+        self.rounds()
+        self.lua.run("local c = phone.contacts[1] c:send_reply(c.replies[2].id)")
+        self.rounds()
+        self.d.incoming.put(msg("m4", "And then?\n1) Yes\n2) No"))
+        self.rounds()
+        sent, before = list(self.d.sent), self.talk()
+        self.assertEqual(before, ["<Hello", "<Which one?", ">2) B", "<And then?"])
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), 2)
+        self.assertEqual(self.talk(1), ["<Hi"])  # the newest conversation goes last, on top
+        self.assertEqual(self.talk(2), before)  # the question is there once
+        self.assertEqual(self.lua.value("phone.contacts[2].spec.name"), "Claude")
+        self.assertEqual(self.d.sent, sent)
+        self.assertEqual(self.lua.value("phone.banners"), [])
+        self.lua.run("local c = phone.contacts[2] c:send_reply(c.replies[1].id)")
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.talk(2), before + [">1) Yes"])
+        self.assertTrue(self.d.sent[-1][1].endswith("1) Yes"))
+
+    def test_open_reply_comes_back_without_its_choice(self):
+        self.d.incoming.put(msg("m1", "Which one?\n1) A\n2) B"))
+        self.rounds()
+        self.lua.run("local c = phone.contacts[1] c:send_reply(c.replies[3].id) keyboard.opts.on_cancel()")
+        self.rounds()
+        self.lua.run("local c = phone.contacts[1] c:send_reply(c.replies[3].id) keyboard.opts.on_done('Both')")
+        self.rounds()
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.talk(), ["<Which one?", ">Both"])
+
+    def test_only_the_last_texts_are_kept(self):
+        for i in range(12):
+            self.d.incoming.put(msg(f"m{i}", f"Text {i}"))
+            self.rounds(1)
+        for i in range(9):
+            self.d.incoming.put(msg(f"n{i}", "Hi", sender=f"ext:{i}"))
+            self.rounds(1)
+        self.rounds()
+        self.assertEqual(self.lua.value("(function() local n = 0 for _ in pairs(store.talks) do n = n + 1 end return n end)()"), 8)
+        self.d.incoming.put(msg("m12", "Text 12"))
+        self.rounds()
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), 8)
+        self.assertEqual(self.talk(8), [f"<Text {i}" for i in range(3, 13)])
+
+    def test_long_messages_come_back_whole(self):
+        words = [f"w{i}é" for i in range(420)]  # more than the 6 texts of the phone
+        self.d.incoming.put(msg("m0", "é" * 200 + " and " + "à" * 130 + " end", sender="ext:other"))
+        self.d.incoming.put(msg("m1", " ".join(words[:200]) + "\n\n" + " ".join(words[200:])))
+        self.d.incoming.put(msg("m2", "ab " * 120 + "\nWhich one?\n1) A\n2) B"))
+        self.rounds()
+        long_word, before = self.talk(1), self.talk(2)
+        for _ in range(2):
+            self.vise.restart()
+            self.rounds()
+        self.assertEqual((self.talk(1), self.talk(2)), (long_word, before))
+        self.assertEqual(len(self.lua.value("store.talks")[relay.contact_id("claude:code-dd")]["texts"]), 1)
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        self.read_pages()
+        self.lua.run('press("UP") screen_texts() press("UP")')
+        self.assertIn("w0é", self.words_with_accents(self.read_pages("UP")))
+        pages = self.read_pages()
+        self.assertEqual(self.words_with_accents(pages), words)
+        self.assertIn("Which one?", " ".join(pages[-1]))
+
+    def words_with_accents(self, pages):
+        return list(dict.fromkeys(re.findall(r"w\d+é", " ".join(" ".join(page) for page in pages))))
+
+    def test_conversations_fit_in_the_storage(self):
+        for i in range(8):
+            for n in range(3):
+                self.d.incoming.put(msg(f"m{i}-{n}", f"{i} " + "é" * 100 + " word" * 1500, sender=f"ext:{i}"))
+                self.rounds(1)
+        self.rounds()
+        talks = self.lua.value("store.talks")
+        self.assertIn(relay.contact_id("ext:7"), talks)
+        self.assertLess(len(json.dumps(talks, ensure_ascii=False).encode("utf-8")), 50000)
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), len(talks))
+
+    def test_conversations_wait_for_the_phone(self):
+        self.d.incoming.put(msg("m1", "Hello"))
+        self.rounds()
+        for tries, late in ((3, True), (25, False)):
+            with self.subTest(late=late):
+                self.vise.restart()
+                self.lua.run("""local make = require
+                    function require(name)
+                        local lib = make(name)
+                        if name ~= "phone_comms" then return lib end
+                        local contact = lib.contact
+                        lib.contact = function(spec) local c = contact(spec) c.native_id = ready and 7000 or nil return c end
+                        return lib
+                    end
+                    ready = false""")
+                with open(os.path.join(ROOT, "game", "angelia.luau"), encoding="utf-8") as f:
+                    self.lua.run(f.read())
+                self.vise.tick()
+                self.vise.tick()
+                self.assertEqual(self.talk(), [])
+                if late:
+                    self.lua.run("phone.contacts[1].native_id = 7000")
+                self.rounds(tries)
+                self.assertEqual(self.talk(), ["<Hello"])
+
+    def test_start_over_forgets_the_conversations(self):
+        self.d.incoming.put(msg("m1", "Hello"))
+        self.rounds()
+        self.r = self.relay()
+        self.r.clear()
+        self.rounds()
+        self.assertEqual(self.lua.value("store.talks"), [])
+        self.vise.restart()
+        self.rounds()
+        self.assertEqual(self.lua.value("#phone.contacts"), 0)
 
     def test_closed_session(self):
         self.d.incoming.put(msg("m1"))

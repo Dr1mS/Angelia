@@ -171,6 +171,18 @@ if type(saved) == "table" and type(saved.results) == "table" then
     end
 end
 
+-- The last texts of each conversation: VISE forgets them, and the contacts, with the game.
+-- They stay on this PC. contact id -> { name, subtitle, icon, turn, texts = { "<the agent's", ">the player's" } }
+local talks = {}
+local saved_talks = vise.storage.get("talks")
+for id, talk in pairs(type(saved_talks) == "table" and saved_talks or {}) do
+    if type(id) == "string" and type(talk) == "table" and type(talk.name) == "string"
+        and type(talk.turn) == "number" and type(talk.texts) == "table" then
+        talks[id] = talk
+    end
+end
+local restoring = 0 -- how many times the phone was asked to take them back, or nil once it is done
+
 -- What the player chose in the app. The first value is the one of a new installation.
 local CHOICES = {
     { key = "pets", label = "Pets on the screen", { "off", "Off" }, { "news", "For news" }, { "work", "At work" },
@@ -461,6 +473,45 @@ end
 
 ---------------------------------------------------------------- messages
 
+-- What comes back after a restart. VISE keeps 64 KB for each script.
+local KEPT_TALKS, KEPT_BYTES = 8, 40000
+local TALK_TEXTS = 10 -- in each conversation, as the phone counts them
+local TEXT_BYTES, TEXT_PARTS = 240, 6 -- what the phone takes: MAX_TEXT and MAX_PARTS in relay.py
+
+-- The text within `size` bytes, without breaking a character.
+local function starting(text, size)
+    while size < #text and continues(text, size + 1) do
+        size = size - 1
+    end
+    return string.sub(text, 1, size)
+end
+
+-- A whole message in the texts the phone takes, as split_texts does in relay.py.
+local function texts_for_phone(text)
+    if #text <= TEXT_BYTES then
+        return { text }
+    end
+    local parts, part = {}, ""
+    for word in string.gmatch(text, "[^ \t\r\n]+") do
+        if #word > TEXT_BYTES then
+            word = starting(word, TEXT_BYTES - 3) .. "…"
+        end
+        local longer = part == "" and word or part .. " " .. word
+        if #longer > TEXT_BYTES then
+            table.insert(parts, part)
+            part = word
+        else
+            part = longer
+        end
+    end
+    table.insert(parts, part)
+    if #parts > TEXT_PARTS then
+        parts = table.move(parts, 1, TEXT_PARTS, 1, {})
+        parts[TEXT_PARTS] = starting(parts[TEXT_PARTS], TEXT_BYTES - 4) .. " …"
+    end
+    return parts
+end
+
 local function reply_options(message)
     local options = {}
     for i, label in ipairs(message.choices) do
@@ -540,16 +591,66 @@ local function talk_of(contact)
     return bubbles
 end
 
+-- A question still waiting is left out: it comes back with the inbox.
+local function remember(contact)
+    local texts, asked = {}, contact.question ~= nil and contact.asked
+    for _, said in ipairs(talk_of(contact)) do
+        if not asked or said.id < asked[1] or said.id > asked[2] then
+            table.insert(texts, (said.mine and ">" or "<") .. said.text)
+        end
+    end
+    if #texts == 0 then
+        return
+    end
+    local spec, last = contact.spec, 0
+    local first, room = #texts + 1, TALK_TEXTS
+    while first > 1 do
+        room = room - #texts_for_phone(texts[first - 1])
+        if room < 0 then
+            break
+        end
+        first = first - 1
+    end
+    for _, other in pairs(talks) do
+        last = math.max(last, other.turn)
+    end
+    talks[spec.id] = { name = spec.name, subtitle = spec.subtitle, icon = spec.icon, turn = last + 1,
+        texts = table.move(texts, first, #texts, 1, {}) }
+    local ids, bytes = {}, 0
+    for id in pairs(talks) do
+        table.insert(ids, id)
+    end
+    table.sort(ids, function(a, b)
+        return talks[a].turn > talks[b].turn
+    end)
+    for i, id in ipairs(ids) do -- from the newest
+        for _, text in ipairs(talks[id].texts) do
+            bytes = bytes + #text
+        end
+        if i > KEPT_TALKS or i > 1 and bytes > KEPT_BYTES then
+            talks[id] = nil
+        end
+    end
+    vise.storage.set("talks", talks)
+end
+
+local function last_id(contact)
+    local talk = contact.handle:get_thread()
+    return #talk > 0 and talk[#talk].id or 0
+end
+
 local function finish_open_reply(contact, message, text)
     make_room(contact, 1)
     if text == "" then
         -- The phone dropped the replies when one was picked: ask again.
         contact.handle:send_text(message.texts[#message.texts], { silent = true, replies = reply_options(message) })
         note_last(contact, false)
+        contact.asked[2] = last_id(contact)
         return
     end
     contact.question = nil
     contact.handle:send_reply(text)
+    remember(contact)
     answer(message, text)
 end
 
@@ -578,6 +679,7 @@ local function on_reply(contact, reply_id)
     number = tonumber(number)
     if number ~= OPEN_REPLY then
         contact.question = nil
+        remember(contact)
         answer(message, number)
         return
     end
@@ -605,9 +707,55 @@ local function contact_for(spec)
     if handle == nil then
         return nil
     end
-    contact.handle, contact.name, contact.icon = handle, spec.name, spec.icon
+    contact.handle, contact.name, contact.icon, contact.spec = handle, spec.name, spec.icon, spec
     contacts[spec.id] = contact
     return contact
+end
+
+-- Give the phone its contacts and conversations back, the newest last. False while it cannot
+-- take them yet: a text sent before the contact is on the phone would only show in the app.
+local RESTORE_TRIES = 20
+local function restore_talks()
+    local ids = {}
+    for id in pairs(talks) do
+        table.insert(ids, id)
+    end
+    table.sort(ids, function(a, b)
+        return talks[a].turn < talks[b].turn
+    end)
+    restoring = restoring + 1
+    local ready = true
+    for _, id in ipairs(ids) do
+        ready = icon_ready(talks[id].icon) and ready
+    end
+    if not ready then
+        return false -- the pictures have their own limit
+    end
+    for _, id in ipairs(ids) do
+        local talk = talks[id]
+        local contact = contact_for({ id = id, name = talk.name, subtitle = talk.subtitle, icon = talk.icon })
+        ready = contact ~= nil and type(contact.handle.native_id) == "number" and ready
+    end
+    if not ready and restoring < RESTORE_TRIES then
+        return false
+    end
+    for _, id in ipairs(ids) do
+        local contact = contacts[id]
+        for _, text in ipairs(contact ~= nil and talks[id].texts or {}) do
+            if string.sub(text, 1, 1) == ">" then
+                contact.handle:send_reply(string.sub(text, 2))
+            else
+                local whole = { text = string.sub(text, 2) }
+                for _, part in ipairs(texts_for_phone(whole.text)) do
+                    if contact.handle:send_text(part, { silent = true }) then
+                        note_last(contact, whole)
+                    end
+                end
+            end
+        end
+    end
+    restoring = nil
+    return true
 end
 
 -- One banner at a time: when several leave the screen together, the game may keep some for good.
@@ -654,8 +802,12 @@ local function show(message)
     if asks and contact.question ~= nil then
         return nil
     end
+    if not asks and announced[message.id] and talks[message.contact.id] ~= nil then
+        return "ok" -- shown before a restart: it came back with the conversation
+    end
     make_room(contact, #message.texts + (asks and ANSWER_TEXTS or 0))
     local whole = { text = message.full or table.concat(message.texts, " ") }
+    local before = last_id(contact)
     for i, text in ipairs(message.texts) do
         local opts = { silent = true } -- the banner has its own turn
         if asks and i == #message.texts then
@@ -670,7 +822,9 @@ local function show(message)
     end
     if asks then
         contact.question, contact.open_reply = message, message.open_reply
+        contact.asked = { before + 1, last_id(contact) }
     end
+    remember(contact)
     if not announced[message.id] then
         announced[message.id] = true
         table.insert(banners, { message = message, contact = contact })
@@ -689,6 +843,7 @@ local function send_first(agent, text)
     end
     make_room(contact, 1)
     contact.handle:send_reply(text)
+    remember(contact)
     local n = 1
     while answers[WRITE .. agent.contact.id .. ":" .. n] ~= nil do
         n = n + 1
@@ -744,7 +899,8 @@ local function start_over()
         end
         contact.handle:remove()
     end
-    contacts, results, answers, asking, banners = {}, {}, {}, {}, {}
+    contacts, results, answers, asking, banners, talks = {}, {}, {}, {}, {}, {}
+    vise.storage.set("talks", talks)
     app.agent, app.settings, app.placing, app.selected = nil, false, false, 1
 end
 
@@ -757,11 +913,14 @@ local function read_inbox()
     if inbox == nil or not icons_ready(inbox) then
         return
     end
-    inbox_seen = inbox.number
     if inbox.cleared ~= nil and inbox.cleared ~= cleared then
         cleared = inbox.cleared
         start_over()
     end
+    if restoring ~= nil and not restore_talks() then
+        return -- this inbox is looked at again
+    end
+    inbox_seen = inbox.number
     keys = inbox.keys
     has_window = inbox.window
     agents = inbox.agents
