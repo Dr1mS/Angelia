@@ -499,16 +499,16 @@ local function texts_for_phone(text)
         local longer = part == "" and word or part .. " " .. word
         if #longer > TEXT_BYTES then
             table.insert(parts, part)
+            if #parts == TEXT_PARTS then
+                parts[TEXT_PARTS] = starting(part, TEXT_BYTES - 4) .. " …"
+                return parts
+            end
             part = word
         else
             part = longer
         end
     end
     table.insert(parts, part)
-    if #parts > TEXT_PARTS then
-        parts = table.move(parts, 1, TEXT_PARTS, 1, {})
-        parts[TEXT_PARTS] = starting(parts[TEXT_PARTS], TEXT_BYTES - 4) .. " …"
-    end
     return parts
 end
 
@@ -904,6 +904,7 @@ local function start_over()
     app.agent, app.settings, app.placing, app.selected = nil, false, false, 1
 end
 
+local SHOWN_AT_ONCE = 3
 local function read_inbox()
     if not vise.exports.has("angelia.inbox") then
         return
@@ -936,9 +937,15 @@ local function read_inbox()
     for _, key in ipairs(inbox.taken) do
         answers[key] = nil
     end
+    local shown = 0
     for _, message in ipairs(inbox.messages) do
         if results[message.id] == nil and answers[message.id] == nil then
+            if shown == SHOWN_AT_ONCE then
+                inbox_seen = nil -- the others at the next look: too much for one tick
+                break
+            end
             results[message.id] = show(message)
+            shown = shown + (results[message.id] and 1 or 0)
         end
     end
     for key, typed_text in pairs(inbox.typed) do
@@ -1176,13 +1183,13 @@ end
 -- The keys while a conversation is read page by page: { id, line, up } is the line of a text at
 -- the top of the page, or at its bottom with `up`. True when the press was for the page.
 local function turn_page(press)
-    local page = app.page
-    if page == nil then
-        return true -- not drawn yet
-    end
+    local page = app.page -- nil until it is drawn
     if pressed("UP", "DPAD_UP") then
-        app.reading = page.before or app.reading
+        app.reading = page and page.before or app.reading
     elseif pressed("DOWN", "DPAD_DOWN") then
+        if page == nil then
+            return true
+        end
         app.reading, app.selected = page.after, 1
     elseif pressed("ENTER", "A") or press == "accept" then
         app.reading, app.selected, app.wait = nil, 1, 0.2 -- to the answers
@@ -1303,58 +1310,109 @@ local function put(text, x, y, size, color, opts)
     UI.draw.text(text, x, y, opts)
 end
 
--- A path or a link can be wider than a line: adds its full lines, and returns the rest.
-local function break_word(lines, word, size, width)
-    local from, at = 1, 1
-    while at <= #word do
-        local after = at + 1
-        while continues(word, after) do
-            after = after + 1
-        end
-        if at > from and UI.draw.measure(string.sub(word, from, after - 1), size) > width then
-            table.insert(lines, string.sub(word, from, at - 1))
-            from = at
-        end
-        at = after
-    end
-    return string.sub(word, from)
-end
-
--- The text in lines of at most `width`.
+-- VISE stops a script for good when it does too much in one tick, about 120000 calls and turns
+-- of a loop: the kit measures a letter once, and the lines of a text are kept.
+local LETTER = "[%z\1-\127\194-\244][\128-\191]*"
+local letter_widths = {} -- size -> letter -> width
 local wrapped = {}
 local wrapped_count = 0
-local function lines_of(text, size, width)
+local letters_missing = false
+
+-- The kit makes the letters its font lacks a little later, and measures a "?" until then.
+local function watch_letters()
+    local missing = UI.draw.text_ready ~= nil and not UI.draw.text_ready()
+    if letters_missing and not missing then
+        letter_widths, wrapped, wrapped_count = {}, {}, 0
+    end
+    letters_missing = missing
+end
+
+local function width_of(letter, widths, size)
+    local width = widths[letter]
+    if width == nil then
+        width = UI.draw.measure(letter, size)
+        widths[letter] = width
+    end
+    return width
+end
+
+-- Adds a word to a text being cut in lines: job = { lines, line, wide, ... }.
+local function add_word(job, word)
+    local widths, size, width = job.widths, job.size, job.width
+    local word_wide, from, at = 0, 1, 1
+    for letter in string.gmatch(word, LETTER) do
+        local more = widths[letter] or width_of(letter, widths, size)
+        if word_wide + more > width and at > from then -- a path or a link, wider than a line
+            if job.line ~= "" then
+                table.insert(job.lines, job.line)
+                job.line = ""
+            end
+            table.insert(job.lines, string.sub(word, from, at - 1))
+            word_wide, from = 0, at
+        end
+        word_wide, at = word_wide + more, at + #letter
+    end
+    word = string.sub(word, from)
+    local space = width_of(" ", widths, size)
+    if job.line ~= "" and job.wide + space + word_wide > width then
+        table.insert(job.lines, job.line)
+        job.line = ""
+    end
+    if job.line == "" then
+        job.line, job.wide = word, word_wide
+    else
+        job.line, job.wide = job.line .. " " .. word, job.wide + space + word_wide
+    end
+end
+
+local function end_paragraph(job)
+    if job.line ~= "" or #job.lines > 0 and job.lines[#job.lines] ~= "" then
+        table.insert(job.lines, job.line) -- one empty line at most between two paragraphs
+    end
+    job.line = ""
+end
+
+-- The text in lines of at most `width`. A message can be long: with `in_turns`, it is cut over
+-- several frames, and this returns nil until it is done.
+local WRAPPED_A_FRAME = 1200 -- bytes
+local wrap_left = WRAPPED_A_FRAME
+local function lines_of(text, size, width, in_turns)
     local key = size .. ":" .. width .. ":" .. text
-    if wrapped[key] == nil then
-        local lines = {}
-        for paragraph in string.gmatch(text .. "\n", "([^\n]*)\n") do
-            local line = ""
-            for word in string.gmatch(paragraph, "[^ \t\r]+") do -- "%s" can take a byte of "à" for a space
-                local longer = line == "" and word or line .. " " .. word
-                if UI.draw.measure(longer, size) <= width then
-                    line = longer
-                else
-                    if line ~= "" then
-                        table.insert(lines, line)
-                    end
-                    line = break_word(lines, word, size, width)
-                end
-            end
-            if line ~= "" or #lines > 0 and lines[#lines] ~= "" then
-                table.insert(lines, line) -- one empty line at most between two paragraphs
-            end
-        end
-        if #lines > 1 and lines[#lines] == "" then
-            table.remove(lines)
-        elseif #lines == 0 then
-            lines[1] = ""
-        end
+    local job = wrapped[key]
+    if job == nil then
         if wrapped_count > 200 then
             wrapped, wrapped_count = {}, 0
         end
-        wrapped[key], wrapped_count = lines, wrapped_count + 1
+        letter_widths[size] = letter_widths[size] or {}
+        job = { lines = {}, line = "", wide = 0, at = 1, size = size, width = width, widths = letter_widths[size] }
+        wrapped[key], wrapped_count = job, wrapped_count + 1
     end
-    return wrapped[key]
+    while not job.done do
+        if in_turns and wrap_left <= 0 then
+            return nil
+        end
+        local _, blank = string.find(text, "^[ \t\r]*", job.at) -- "%s" can take a byte of "à" for a space
+        local from = blank + 1
+        local _, to = string.find(text, "^[^ \t\r\n]+", from)
+        if to ~= nil then
+            to = math.min(to, from + 300) -- a word without an end is cut in turns too
+            while to < #text and continues(text, to + 1) do
+                to = to + 1
+            end
+            add_word(job, string.sub(text, from, to))
+            wrap_left = wrap_left - (to - from + 4)
+            job.at = to + 1
+        else
+            end_paragraph(job)
+            job.at, job.done = from + 1, from > #text
+        end
+    end
+    if #job.lines > 1 and job.lines[#job.lines] == "" then
+        table.remove(job.lines)
+    elseif #job.lines == 0 then
+        job.lines[1] = ""
+    end
+    return job.lines
 end
 
 -- The pet of an agent, drawn from the blocks of Paros (https://github.com/Dr1mS/Paros). Each block
@@ -1676,18 +1734,43 @@ local READ_TEXT, READ_STEP = 17, 23
 local function draw_page(agent, bubbles, x, top, w, bottom, u)
     put(agent.contact.name, x, top, 16 * u, WHITE, { face = "bold", max_width = w })
     top = top + 30 * u
-    local lines, at = {}, nil
+    -- Only the texts around the page: a whole conversation would be too much for one tick.
+    local here = nil
     for b, bubble in ipairs(bubbles) do
-        local texts = lines_of(bubble.text, READ_TEXT * u, w - 22 * u)
+        here = bubble.id == app.reading.id and b or here
+    end
+    if here == nil then
+        return false -- that text has left the conversation
+    end
+    local from, to, around = here, here, 2 * UI.draw.GAME.max_per_frame
+    local letters = 0
+    while from > 1 and letters < around do
+        from = from - 1
+        letters = letters + #bubbles[from].text
+    end
+    letters = 0
+    while to < #bubbles and letters < around do
+        to = to + 1
+        letters = letters + #bubbles[to].text
+    end
+    if lines_of(bubbles[here].text, READ_TEXT * u, w - 22 * u, true) == nil then
+        app.page = nil
+        return true -- drawn as soon as its lines are ready
+    end
+    local lines, at = {}, 1
+    for b = from, to do
+        local bubble = bubbles[b]
+        local texts = lines_of(bubble.text, READ_TEXT * u, w - 22 * u, true)
+        if texts == nil then
+            app.page = nil
+            return true
+        end
         for n, text in ipairs(texts) do
             table.insert(lines, { text = text, bubble = b, line = n, id = bubble.id })
             if bubble.id == app.reading.id and n <= (app.reading.line or #texts) then
                 at = #lines
             end
         end
-    end
-    if at == nil then
-        return false -- that text has left the conversation
     end
     -- From line `at`, how far the page goes: down, or up.
     local answer_word = contacts[agent.contact.id].question and "answer" or "write"
@@ -1744,6 +1827,18 @@ local function draw_talk(agent, x, top, w, bottom, u)
         end
         app.reading = nil
     end
+    -- Too long for this screen: a message opens on its first page, once.
+    local newest = bubbles[#bubbles]
+    local function open_page()
+        contact.opened = newest.id
+        app.reading = { id = newest.id, line = 1 }
+        draw_page(agent, bubbles, x, top, w, bottom, u)
+    end
+    local unread = newest ~= nil and not newest.mine and contact.opened ~= newest.id
+    if unread and letters_in(newest.text) > UI.draw.GAME.max_per_frame then
+        open_page()
+        return
+    end
     -- What can be picked, from the bottom. The selected one is written in full.
     local rows, step = app_rows(), 38 * u
     local room = math.min(#rows, 5)
@@ -1756,8 +1851,8 @@ local function draw_talk(agent, x, top, w, bottom, u)
     end
     local talk_top, talk_bottom = top + 52 * u, rows_top - 8 * u
     -- The pet itself, in place of the small one, when the last text leaves it its room.
-    local newest = bubbles[#bubbles]
-    local newest_lines = newest and lines_of(newest.text, TEXT * u, w * 0.72) or {}
+    local newest_lines = newest and lines_of(newest.text, TEXT * u, w * 0.72, true) or {}
+    local ready = newest == nil or #newest_lines > 0
     local pet = PETS[kind_of(agent)]
     local floor = top + 164 * u
     local stage = room < 5 and pet ~= nil
@@ -1766,15 +1861,12 @@ local function draw_talk(agent, x, top, w, bottom, u)
         stage = lines_that_fit(newest_lines, talk_bottom - floor - 28 * u,
             sprites_left() - rows_sprites - pet_sprites - 2 * HINT_SPRITES, u) == #newest_lines
     end
-    -- Too long for this screen: it opens on its first page, once.
-    if newest ~= nil and not stage and not newest.mine and contact.opened ~= newest.id then
+    if unread and ready and not stage then
         local others = 2 + letters_in(agent.contact.name) + (pet and #pet.body + #pet.legs + 20 or 1)
             + math.min(letters_in(doing_of(agent) or status_of(agent)[1]), 40)
         if lines_that_fit(newest_lines, talk_bottom - talk_top - 18 * u,
             sprites_left() - rows_sprites - others - HINT_SPRITES, u) < #newest_lines then
-            contact.opened = newest.id
-            app.reading = { id = newest.id, line = 1 }
-            draw_page(agent, bubbles, x, top, w, bottom, u)
+            open_page()
             return
         end
     end
@@ -1800,10 +1892,13 @@ local function draw_talk(agent, x, top, w, bottom, u)
     y = talk_bottom
     for i = #bubbles, 1, -1 do
         local bubble = bubbles[i]
-        local lines = lines_of(bubble.text, TEXT * u, w * 0.72)
+        local lines = lines_of(bubble.text, TEXT * u, w * 0.72, true)
+        if lines == nil then
+            break -- in the next frames
+        end
         local fit = lines_that_fit(lines, y - talk_top - 18 * u, sprites_left() - HINT_SPRITES, u)
         if fit < #lines then
-            app.above, hint = { id = bubble.id, line = #lines_of(bubble.text, READ_TEXT * u, w - 22 * u), up = true }, "Up: older texts"
+            app.above, hint = { id = bubble.id, up = true }, "Up: older texts" -- from its end
             if i == #bubbles then
                 app.above, hint = { id = bubble.id, line = 1 }, "Up: read it all"
                 if fit >= 2 then -- its end, at least
@@ -1888,6 +1983,8 @@ local function draw_pets_on_screen()
 end
 
 local function draw_app(dt)
+    watch_letters()
+    wrap_left = WRAPPED_A_FRAME
     follow_pets(dt)
     draw_pets_on_screen()
     if not app.open or typing ~= nil then

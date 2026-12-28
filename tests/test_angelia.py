@@ -140,6 +140,16 @@ vise = { log = function() end,
 phone = { contacts = {}, banners = {}, cleared = {}, refuse = false }
 UI = { ticks = 0, tick = function() UI.ticks = UI.ticks + 1 end, text = function(text) table.insert(drawn, text) end }
 UI.hud = function(f) hud = f end
+-- As much work as in the kit: VISE stops a script that does too much in one tick.
+local function advance(code) return code end
+local function work(text, passes)
+    for _ = 1, 16 do advance(0) end -- the choice of a font
+    local codes = {}
+    for i = 1, #text do table.insert(codes, string.byte(text, i)) end
+    for _ = 1, passes do
+        for _, code in ipairs(codes) do advance(code) end
+    end
+end
 UI.draw = { GAME = { max_per_frame = 360 }, state = { screen_w = 2560, screen_h = 1440 },
     set_screen = function(w, h) UI.draw.state.screen_w, UI.draw.state.screen_h = w, h end,
     width = function() return 1080 * UI.draw.state.screen_w / UI.draw.state.screen_h end,
@@ -147,10 +157,11 @@ UI.draw = { GAME = { max_per_frame = 360 }, state = { screen_w = 2560, screen_h 
     image = function(...) sprites = sprites + 1 record("image", ...) end,
     rect = function(...) sprites = sprites + 1 record("rect", ...) end,
     count = function() return sprites end,
-    measure = function(text, size) return #text * size * 0.5 end,
+    measure = function(text, size) work(text, 1) return #text * size * 0.5 end,
     shape = function(...) sprites = sprites + 1 record("shape", ...) end,
     round_rect = function(...) sprites = sprites + 7 record("rect", ...) end,
     text = function(text, x, y, opts)
+        work(text, 6)
         sprites = sprites + #string.gsub(text, "%s", "")
         table.insert(shown, text)
         record("text", text, x, y, opts)
@@ -236,8 +247,10 @@ function pick(i, n)
 end
 function record(...) table.insert(drawing, { ... }) end
 function screen_texts()
-    drawing, shown, sprites = {}, {}, 0
-    hud(0.1)
+    for frame = 1, 20 do -- a long message takes a few frames
+        drawing, shown, sprites = {}, {}, 0
+        hud(frame == 20 and 0.1 or 0)
+    end
     assert(glass.target == 0 and UI.draw.state.screen_w == 2560, "the screen was not given back")
     return shown
 end
@@ -266,6 +279,24 @@ function json(v)
     end
     return tostring(v)
 end
+"""
+
+
+# VISE counts the calls and the turns of the loops, and stops the script for good at 120000 in one
+# tick. Lua 5.4 cannot count them: this counts the calls and the lines, which is more.
+COUNT_STEPS = """
+most_steps, steps_in = 0, ""
+local function counted(name, f)
+    return function(...)
+        local steps = 0
+        debug.sethook(function() steps = steps + 1 end, "cl")
+        local ok, err = pcall(f, ...)
+        debug.sethook()
+        if steps > most_steps then most_steps, steps_in = steps, name end
+        assert(ok, err)
+    end
+end
+tick, hud = counted("tick", tick), counted("hud", hud)
 """
 
 
@@ -1469,6 +1500,12 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.assertEqual(self.words_of([self.lua.value("screen_texts()")]), self.words_of([page]))
 
+    def test_app_can_be_left_while_a_page_gets_ready(self):
+        self.d.incoming.put(msg("m1", "some words " * 700))
+        self.open_app()
+        self.lua.run('screen_texts() press("ENTER") hud(0) press("DOWN") press("BACKSPACE")')
+        self.assertIn("Settings", self.lua.value("screen_texts()"))
+
     def test_choices_leave_room_for_the_question(self):
         self.icons["claude"] = "angelia_claude_1.png"
         choices = "\n".join(f"{i}) A choice of a decent length, number {i}" for i in range(1, 8))
@@ -1655,6 +1692,54 @@ class RoundTrip(unittest.TestCase):
         self.vise.restart()
         self.rounds()
         self.assertEqual(self.lua.value("#phone.contacts"), len(talks))
+
+    def test_no_tick_does_too_much(self):
+        """The long message that stopped the mod in the game, after a full conversation."""
+        self.d.live["codex:abc"] = ("Mnemos", "wakes on message")
+        self.icons["claude"] = "angelia_claude_1.png"
+        self.lua.run(COUNT_STEPS)
+
+        def light(what):
+            self.assertLess(self.lua.value("most_steps"), 40000, what + ", " + self.lua.value("steps_in"))
+            self.lua.run("most_steps = 0")
+        for i in range(12):
+            self.d.incoming.put(msg(f"m{i}", f"{i} " + "some words " * 20))
+        self.rounds()
+        light("short texts")
+        self.d.incoming.put(msg("long", "Start. " + "With C:/a/path/" + "that/is/long/" * 9 + " and " + "some more words " * 85
+                                + "\nIs it all?\n1) Yes\n2) No"))
+        self.rounds()
+        light("a long message arrives")
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        self.read_pages()
+        light("reading it")
+        self.lua.run('press("UP") screen_texts() press("UP")')
+        self.read_pages("UP")
+        light("going back up")
+        self.lua.run('press("ENTER") screen_texts() press("ENTER")')  # the question is answered
+        self.rounds()
+        self.assertEqual(len(self.d.sent), 1)
+        for i in range(10):
+            self.d.incoming.put(msg(f"huge{i}", f"{i} " + "é à " * 2600,
+                                sender=("claude:code-dd", "claude:other_one", "codex:abc")[i % 3]))
+        self.rounds()
+        light("huge messages arrive")
+        read = 0
+        self.lua.run('press("BACKSPACE") screen_texts()')
+        for down in range(1, len(self.r.agents) + 1):
+            self.lua.run('press("ENTER")')
+            for key in ("DOWN", "DOWN", "ENTER", "UP", "UP", "UP"):
+                read += "é à é à" in " ".join(self.lua.value("screen_texts()"))
+                self.lua.run(f'press("{key}")')
+            self.assertIn("Backspace: back", self.lua.value("screen_texts()"))
+            light("reading huge messages")
+            self.lua.run('press("BACKSPACE") screen_texts() ' + 'press("DOWN") ' * down + "screen_texts()")
+        self.assertGreater(read, 10)
+        self.vise.restart()
+        self.lua.run(COUNT_STEPS)
+        self.rounds()
+        light("after a restart")
 
     def test_conversations_wait_for_the_phone(self):
         self.d.incoming.put(msg("m1", "Hello"))
