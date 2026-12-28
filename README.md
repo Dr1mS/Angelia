@@ -26,7 +26,7 @@ In ancient Greek, *angelia* (ἀγγελία) is the message, the news someone b
 and back.
 
 Status: the first round trip worked in the game on December 27, 2026, on a single PC
-(Windows 11, Tequila 0.7.2 in native mode, GTA 6 1.0.2.1, VISE 1.1.0). It has not been tried
+(Windows 11, GTA 6 1.0.2.1, now with Tequila 0.8.0 in native mode and VISE 1.2.0). It has not been tried
 anywhere else. Texts, replies, the reply window, banners and the app drawn on the phone all
 work in the game, with Claude Code, Codex and Antigravity.
 
@@ -186,7 +186,7 @@ messages and your save are not touched.
 keeps the last 10 texts of the 8 newest conversations and gives them back at the next start.
 They stay on this PC, in `scripts/.data/angelia.json`, and `--clear` erases them. A conversation
 that ends with a text of the agent shows as unread again. With very long messages, fewer come
-back: VISE keeps 64 KB for each script.
+back: one can count for 6 of the 10 texts, and VISE keeps 64 KB for each script.
 
 **A Claude session can sleep.** The Claude app stops a session that has nothing to do. It stays
 in the app, and what you write to it is kept for up to a day, then delivered when it wakes up.
