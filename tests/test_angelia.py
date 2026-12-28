@@ -9,6 +9,7 @@ bridge.py with a folder of its own.
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1321,16 +1322,126 @@ class RoundTrip(unittest.TestCase):
                             self.assertLessEqual(self.lua.value("sprites"), 360)
                         self.lua.run('press("ENTER")')
 
-    def test_app_shows_the_end_of_a_long_question(self):
+    def read_pages(self, key="DOWN", most=40):
+        """The pages of a conversation, until the answers are back (or the first page, with "UP")."""
+        pages = []
+        for _ in range(most):
+            texts = self.lua.value("screen_texts()")
+            self.assertLessEqual(self.lua.value("sprites"), 360)
+            if not any(t.startswith("Down: ") for t in texts) or key == "UP" and "Up: go back" not in texts:
+                return pages + [texts] if key == "UP" else pages
+            pages.append(texts)
+            self.lua.run(f'press("{key}")')
+        self.fail("the pages never end")
+
+    def words_of(self, pages):
+        """The numbered words read on the pages, each one once."""
+        return list(dict.fromkeys(re.findall(r"w\d+", " ".join(" ".join(page) for page in pages))))
+
+    def test_app_reads_a_long_message_from_its_start(self):
+        self.icons["claude"] = "angelia_claude_1.png"
+        words = [f"w{i}" for i in range(500)]  # more than the phone keeps in its texts
+        self.d.incoming.put(msg("m1", " ".join(words[:250]) + "\n\n" + " ".join(words[250:]) + " Shall I?\n1) Yes\n2) No"))
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        pages = self.read_pages()
+        self.assertGreater(len(pages), 3)
+        self.assertEqual(self.words_of(pages), words)
+        self.assertIn("Down: answer", pages[-1])
+        texts = self.lua.value("screen_texts()")  # the answers, with the end of the question
+        self.assertIn("1) Yes", texts)
+        self.assertIn("Shall I?", " ".join(texts))
+        self.assertIn("Up: read it all", texts)
+        self.lua.run('press("BACKSPACE") press("ENTER")')  # the second time, the answers at once
+        self.assertIn("1) Yes", self.lua.value("screen_texts()"))
+        self.lua.run('press("UP")')
+        self.assertIn("w0", " ".join(self.lua.value("screen_texts()")))
+        self.lua.run('press("ENTER")')  # to the answers, without picking one
+        self.assertIn("1) Yes", self.lua.value("screen_texts()"))
+        self.rounds()
+        self.assertEqual(self.d.sent, [])
+        self.lua.run('press("ENTER")')
+        self.rounds()
+        self.assertEqual(len(self.d.sent), 1)
+
+    def test_app_shows_a_message_of_two_texts_as_one(self):
+        self.d.incoming.put(msg("m1", "Hello there.\n" + "ab " * 70 + "and the end."))
+        self.open_app()
+        self.assertEqual(len(self.lua.value("phone.contacts[1].texts")), 1)
+        self.d.incoming.put(msg("m2", "First words, " + "ab " * 90 + "last words."))
+        self.rounds()
+        self.assertEqual(len(self.lua.value("phone.contacts[1].texts")), 3)
+        self.lua.run('press("ENTER")')
+        page = self.lua.value("screen_texts()")
+        self.assertIn("First words, ab", " ".join(page))
+        self.assertIn("last words.", " ".join(page))
+        bubbles = [d for d in self.lua.value("drawing") if d[0] == "rect" and d[-1] == [51, 43, 69]]
+        self.assertEqual(len(bubbles), 1)
+        self.assertNotIn("Hello", " ".join(page))
+        self.lua.run('press("UP")')
+        self.assertIn("Hello there.", self.lua.value("screen_texts()"))
+
+    def test_app_goes_back_to_older_texts(self):
+        words = [f"w{i}" for i in range(400)]
+        for i in range(10):
+            self.d.incoming.put(msg(f"m{i}", " ".join(words[i * 40:i * 40 + 40])))
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        self.read_pages()
+        self.assertIn("Up: older texts", self.lua.value("screen_texts()"))
+        self.lua.run('press("UP")')
+        back = self.read_pages("UP")
+        self.assertIn("w0", self.words_of(back))
+        down = self.read_pages()
+        self.assertEqual(self.words_of(down), words)
+
+    def test_app_breaks_what_is_wider_than_a_line(self):
+        path = "C:/" + "/".join(f"folder{i}" for i in range(12))
+        self.d.incoming.put(msg("m1", "See " + path + " for it"))
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        self.lua.run("screen_texts()")
+        texts = [d for d in self.lua.value("drawing") if d[0] == "text"]
+        self.assertIn(path, "".join(d[1] for d in texts))
+        width = self.lua.value("1080 * 690 / 1206")
+        for d in texts:
+            self.assertLess(len(d[1]) * d[4]["size"] * 0.5, width)
+
+    def test_app_writes_the_picked_choice_in_full(self):
+        self.d.incoming.put(msg("m1", "Which?\n1) Short\n2) " + "abcd " * 11 + "end"))
+        self.open_app()
+        self.lua.run('press("ENTER") press("DOWN")')
+        self.assertIn("end", " ".join(t for t in self.lua.value("screen_texts()") if "2) " not in t))
+
+    def test_app_does_not_repeat_a_question_asked_again(self):
+        self.d.incoming.put(msg("m1", "Start " + "ab " * 180 + "end?\n1) Yes\n2) No"))
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        before = self.read_pages()
+        self.lua.run("pick(1, 3) keyboard.opts.on_cancel() screen = nil tick(2) press('UP')")
+        self.assertEqual(self.read_pages(), before)
+
+    def test_reading_stays_in_place_when_a_text_arrives(self):
+        self.d.incoming.put(msg("m1", " ".join(f"w{i}" for i in range(200))))
+        self.open_app()
+        self.lua.run('press("ENTER") screen_texts() press("DOWN")')
+        page = self.lua.value("screen_texts()")
+        self.d.incoming.put(msg("m2", "Something new"))
+        self.rounds()
+        self.assertEqual(self.words_of([self.lua.value("screen_texts()")]), self.words_of([page]))
+
+    def test_choices_leave_room_for_the_question(self):
         self.icons["claude"] = "angelia_claude_1.png"
         choices = "\n".join(f"{i}) A choice of a decent length, number {i}" for i in range(1, 8))
         self.d.incoming.put(msg("m1", "word " * 45 + "the end?\n" + choices))
         self.open_app()
         self.lua.run('press("ENTER")')
-        texts = self.lua.value("screen_texts()")
-        self.assertIn("the end?", " ".join(texts))
-        self.assertIn("...", texts)
-        self.assertLessEqual(self.lua.value("sprites"), 360)
+        self.assertIn("the end?", " ".join(self.read_pages()[-1]))
+        for _ in range(8):
+            texts = self.lua.value("screen_texts()")
+            self.assertIn("Up: read it all", texts)
+            self.assertLessEqual(self.lua.value("sprites"), 360)
+            self.lua.run('press("DOWN")')
 
     def test_app_writes_first(self):
         self.with_window()

@@ -131,6 +131,8 @@ Steps:
    whether it is working, ready or waiting for your answer. Up and Down move, Enter opens,
    Backspace goes back (D-pad, A and B on a controller). **Write a message...** starts a
    conversation from the game.
+7. In the app, a message too long for the screen opens on its first page: Down reads on, up to
+   the answers, and Up goes back, to the older texts too. Enter goes straight to the answers.
 
 A message without numbered choices arrives as a plain text, handy for "I'm done".
 
@@ -183,8 +185,8 @@ messages and your save are not touched.
 ## Limits
 
 - 7 choices per question plus the open reply, 63 bytes per choice, 6 texts of 240 bytes per
-  message, 200 bytes for an open reply. A choice that is too long is cut on its button and
-  written in full in the text.
+  message in Messages, 200 bytes for an open reply. A choice that is too long is cut on its
+  button and written in full in the text. The app shows up to 8000 bytes of a message.
 - One question at a time per session. The next one waits for your reply.
 - Conversations sit at the bottom of the Messages list: VISE adds them after the game's own
   ([VISE issue 554](https://github.com/letilav0/VISE/issues/554)).
@@ -194,7 +196,7 @@ messages and your save are not touched.
 - The app takes the phone's screen while it is open. The game's own button hints stay in the
   corner. If no phone is found in the character's hand, the app shows as a panel on the left.
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
-  for all mods. In a long conversation, only the last texts are shown.
+  for all mods. That is about 300 letters: a longer conversation is read page by page.
 - The reply window needs the game in borderless or windowed mode.
 - What an agent is doing is only known for the Claude Code, Codex and Antigravity sessions on
   this PC. The relay reads it from the journals these programs already keep there, a second or

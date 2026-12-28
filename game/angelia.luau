@@ -510,11 +510,42 @@ local function make_room(contact, coming)
     contact.gone = total - kept
 end
 
+-- A long message is several texts on the phone, and only one in the app. For the id of a text:
+-- the message it is a part of, or false for a text the app does not show.
+local function note_last(contact, whole)
+    local talk, known = contact.handle:get_thread(), {}
+    for _, said in ipairs(talk) do
+        known[said.id] = contact.parts and contact.parts[said.id]
+    end
+    if #talk > 0 then
+        known[talk[#talk].id] = whole
+    end
+    contact.parts = known
+end
+
+-- The conversation as the app shows it: { id, text, mine }, from the oldest.
+local function talk_of(contact)
+    local bubbles, last_whole = {}, nil
+    for _, said in ipairs(contact and contact.handle:get_thread() or {}) do
+        local mine, whole = said.from == "player", nil
+        if contact.parts ~= nil then
+            whole = contact.parts[said.id]
+        end
+        local hidden = whole == false or mine and said.text == contact.open_reply
+        if not hidden and (whole == nil or whole ~= last_whole) then
+            table.insert(bubbles, { id = said.id, text = whole and whole.text or said.text, mine = mine })
+        end
+        last_whole = whole or nil
+    end
+    return bubbles
+end
+
 local function finish_open_reply(contact, message, text)
     make_room(contact, 1)
     if text == "" then
         -- The phone dropped the replies when one was picked: ask again.
         contact.handle:send_text(message.texts[#message.texts], { silent = true, replies = reply_options(message) })
+        note_last(contact, false)
         return
     end
     contact.question = nil
@@ -610,7 +641,8 @@ local function next_banner(dt)
     end
 end
 
--- message = { id, contact = { id, name, subtitle, icon }, texts, choices, open_reply, urgent }
+-- message = { id, contact = { id, name, subtitle, icon }, texts, full, choices, open_reply, urgent }
+-- `texts` are for the phone, which only takes short ones, and `full` is for the app.
 -- Returns "ok", "refused" (the phone does not take it), or nil when a question is already
 -- waiting in this conversation: the message then stays in the inbox.
 local function show(message)
@@ -623,6 +655,7 @@ local function show(message)
         return nil
     end
     make_room(contact, #message.texts + (asks and ANSWER_TEXTS or 0))
+    local whole = { text = message.full or table.concat(message.texts, " ") }
     for i, text in ipairs(message.texts) do
         local opts = { silent = true } -- the banner has its own turn
         if asks and i == #message.texts then
@@ -631,6 +664,8 @@ local function show(message)
         local ok = contact.handle:send_text(text, opts)
         if not ok and i == 1 then
             return "refused"
+        elseif ok then
+            note_last(contact, whole)
         end
     end
     if asks then
@@ -785,7 +820,7 @@ local function app_rows()
     if agent == nil then
         for _, listed in ipairs(agents) do
             table.insert(rows, { listed.contact.name, function()
-                app.agent, app.selected = listed.contact.id, 1
+                app.agent, app.selected, app.reading, app.above = listed.contact.id, 1, nil, nil
             end })
         end
         table.insert(rows, { "Settings", function()
@@ -979,6 +1014,26 @@ local function move_pets(dt, press)
     end
 end
 
+-- The keys while a conversation is read page by page: { id, line, up } is the line of a text at
+-- the top of the page, or at its bottom with `up`. True when the press was for the page.
+local function turn_page(press)
+    local page = app.page
+    if page == nil then
+        return true -- not drawn yet
+    end
+    if pressed("UP", "DPAD_UP") then
+        app.reading = page.before or app.reading
+    elseif pressed("DOWN", "DPAD_DOWN") then
+        app.reading, app.selected = page.after, 1
+    elseif pressed("ENTER", "A") or press == "accept" then
+        app.reading, app.selected, app.wait = nil, 1, 0.2 -- to the answers
+    else
+        return false
+    end
+    app.page = nil
+    return true
+end
+
 local function run_app(dt)
     local phone = vise.gameui.phone
     watch_old_glass()
@@ -1017,9 +1072,16 @@ local function run_app(dt)
         move_pets(dt, press)
         return
     end
+    if app.agent ~= nil and app.reading ~= nil and turn_page(press) then
+        return
+    end
     local rows = app_rows()
     app.selected = math.max(math.min(app.selected, #rows), 1)
     if pressed("UP", "DPAD_UP") then
+        if app.agent ~= nil and app.selected == 1 and app.above ~= nil then
+            app.reading = app.above
+            return
+        end
         app.selected = app.selected > 1 and app.selected - 1 or math.max(#rows, 1)
     elseif pressed("DOWN", "DPAD_DOWN") then
         app.selected = app.selected < #rows and app.selected + 1 or 1
@@ -1082,23 +1144,52 @@ local function put(text, x, y, size, color, opts)
     UI.draw.text(text, x, y, opts)
 end
 
+-- A path or a link can be wider than a line: adds its full lines, and returns the rest.
+local function break_word(lines, word, size, width)
+    local from, at = 1, 1
+    while at <= #word do
+        local after = at + 1
+        while continues(word, after) do
+            after = after + 1
+        end
+        if at > from and UI.draw.measure(string.sub(word, from, after - 1), size) > width then
+            table.insert(lines, string.sub(word, from, at - 1))
+            from = at
+        end
+        at = after
+    end
+    return string.sub(word, from)
+end
+
 -- The text in lines of at most `width`.
 local wrapped = {}
 local wrapped_count = 0
 local function lines_of(text, size, width)
     local key = size .. ":" .. width .. ":" .. text
     if wrapped[key] == nil then
-        local lines, line = {}, ""
-        for word in string.gmatch(text, "%S+") do
-            local longer = line == "" and word or line .. " " .. word
-            if line ~= "" and UI.draw.measure(longer, size) > width then
-                table.insert(lines, line)
-                line = word
-            else
-                line = longer
+        local lines = {}
+        for paragraph in string.gmatch(text .. "\n", "([^\n]*)\n") do
+            local line = ""
+            for word in string.gmatch(paragraph, "[^ \t\r]+") do -- "%s" can take a byte of "à" for a space
+                local longer = line == "" and word or line .. " " .. word
+                if UI.draw.measure(longer, size) <= width then
+                    line = longer
+                else
+                    if line ~= "" then
+                        table.insert(lines, line)
+                    end
+                    line = break_word(lines, word, size, width)
+                end
+            end
+            if line ~= "" or #lines > 0 and lines[#lines] ~= "" then
+                table.insert(lines, line) -- one empty line at most between two paragraphs
             end
         end
-        table.insert(lines, line)
+        if #lines > 1 and lines[#lines] == "" then
+            table.remove(lines)
+        elseif #lines == 0 then
+            lines[1] = ""
+        end
         if wrapped_count > 200 then
             wrapped, wrapped_count = {}, 0
         end
@@ -1378,13 +1469,25 @@ local function draw_settings(x, top, w, u)
     end
 end
 
+local TEXT, BUBBLE, BUBBLE_GAP = 14, 14, 7 -- the size of a text, and around it in its bubble
+local BUBBLE_SPRITES = 7
+local HINT_SPRITES = 15 -- "Up: older texts"
+
+local function letters_in(text)
+    return #string.gsub(text, "%s", "")
+end
+
+local function sprites_left()
+    return UI.draw.GAME.max_per_frame - LAST_SPRITES - UI.draw.count()
+end
+
 -- How many of the last lines of a text there is room for, in height and in sprites.
-local function lines_that_fit(lines, height, u)
-    local sprites = UI.draw.GAME.max_per_frame - LAST_SPRITES - UI.draw.count() - 7
+local function lines_that_fit(lines, height, sprites, u)
     local fit = 0
+    sprites = sprites - BUBBLE_SPRITES
     for i = #lines, 1, -1 do
-        sprites = sprites - #string.gsub(lines[i], "%s", "")
-        if sprites < 0 or (fit + 1) * 18 * u + 14 * u > height then
+        sprites = sprites - letters_in(lines[i])
+        if sprites < 0 or ((fit + 1) * 18 + BUBBLE) * u > height then
             break
         end
         fit = fit + 1
@@ -1392,56 +1495,173 @@ local function lines_that_fit(lines, height, u)
     return fit
 end
 
+local function draw_bubble(lines, mine, x, y, w, size, step, u)
+    local wide, h = 0, (#lines * step + BUBBLE) * u
+    for _, line in ipairs(lines) do
+        wide = math.max(wide, UI.draw.measure(line, size * u))
+    end
+    wide = wide + 22 * u
+    local left = mine and x + w - wide or x
+    UI.draw.round_rect(left, y, wide, h, 12 * u, mine and MINE or THEIRS)
+    for n, line in ipairs(lines) do
+        if line ~= "" then
+            put(line, left + 11 * u, y + ((n - 1) * step + 6) * u, size * u, WHITE)
+        end
+    end
+    return h
+end
+
+-- A conversation read page by page: the game shows few letters at once, so they are bigger, and
+-- they have the whole screen.
+local READ_TEXT, READ_STEP = 17, 23
+local function draw_page(agent, bubbles, x, top, w, bottom, u)
+    put(agent.contact.name, x, top, 16 * u, WHITE, { face = "bold", max_width = w })
+    top = top + 30 * u
+    local lines, at = {}, nil
+    for b, bubble in ipairs(bubbles) do
+        local texts = lines_of(bubble.text, READ_TEXT * u, w - 22 * u)
+        for n, text in ipairs(texts) do
+            table.insert(lines, { text = text, bubble = b, line = n, id = bubble.id })
+            if bubble.id == app.reading.id and n <= (app.reading.line or #texts) then
+                at = #lines
+            end
+        end
+    end
+    if at == nil then
+        return false -- that text has left the conversation
+    end
+    -- From line `at`, how far the page goes: down, or up.
+    local answer_word = contacts[agent.contact.id].question and "answer" or "write"
+    local function reach(from, way)
+        local height, sprites, last = bottom - 26 * u - top, sprites_left() - 2 * HINT_SPRITES, from
+        local i = from
+        while lines[i] ~= nil do
+            local starts = i == from or lines[i].bubble ~= lines[i - way].bubble
+            height = height - (READ_STEP + (starts and BUBBLE + BUBBLE_GAP or 0)) * u
+            sprites = sprites - letters_in(lines[i].text) - (starts and BUBBLE_SPRITES or 0)
+            if height < 0 or sprites < 0 then
+                break
+            end
+            last, i = i, i + way
+        end
+        return last
+    end
+    local first = app.reading.up and reach(at, -1) or at
+    local last = reach(first, 1)
+    -- The next page starts with the line that ended this one, unless its text ends there too.
+    local function place(i, up)
+        return { id = lines[i].id, line = lines[i].line, up = up }
+    end
+    local after, before = nil, nil
+    if last < #lines then
+        after = place((lines[last + 1].line == 1 or last == first) and last + 1 or last)
+    end
+    if first > 1 then
+        before = place((lines[first].line == 1 or last == first) and first - 1 or first, true)
+    end
+    app.page = { after = after, before = before }
+    local y, i = top, first
+    while i <= last do
+        local texts, b = {}, lines[i].bubble
+        while i <= last and lines[i].bubble == b do
+            table.insert(texts, lines[i].text)
+            i = i + 1
+        end
+        y = y + draw_bubble(texts, bubbles[b].mine, x, y, w, READ_TEXT, READ_STEP, u) + BUBBLE_GAP * u
+    end
+    put(after and "Down: read on" or "Down: " .. answer_word, x + w, bottom - 14 * u, 13 * u, ACCENT, { align = "right" })
+    if before ~= nil then
+        put("Up: go back", x, bottom - 14 * u, 13 * u, GREY)
+    end
+    return true
+end
+
 local function draw_talk(agent, x, top, w, bottom, u)
-    -- What can be picked, from the bottom.
+    local contact = contacts[agent.contact.id]
+    local bubbles = talk_of(contact)
+    if app.reading ~= nil then
+        if draw_page(agent, bubbles, x, top, w, bottom, u) then
+            return
+        end
+        app.reading = nil
+    end
+    -- What can be picked, from the bottom. The selected one is written in full.
     local rows, step = app_rows(), 38 * u
     local room = math.min(#rows, 5)
-    -- The pet itself, in place of the small one. A long list of choices needs its room, or the
-    -- question would not fit.
-    local stage = room < 5 and PETS[kind_of(agent)] ~= nil
-    draw_agent(agent, x, top, u, not stage)
     local first = first_row(room)
-    local y = bottom - room * step
-    local talk_top, talk_bottom = top + 52 * u, y - 8 * u
+    local picked = lines_of(rows[math.min(app.selected, #rows)][1], TEXT * u, w - 24 * u)
+    local rows_top = bottom - room * step - (#picked - 1) * 18 * u
+    local rows_sprites = 2 * BUBBLE_SPRITES
+    for i = first, first + room - 1 do
+        rows_sprites = rows_sprites + BUBBLE_SPRITES + letters_in(rows[i][1])
+    end
+    local talk_top, talk_bottom = top + 52 * u, rows_top - 8 * u
+    -- The pet itself, in place of the small one, when the last text leaves it its room.
+    local newest = bubbles[#bubbles]
+    local newest_lines = newest and lines_of(newest.text, TEXT * u, w * 0.72) or {}
+    local pet = PETS[kind_of(agent)]
+    local floor = top + 164 * u
+    local stage = room < 5 and pet ~= nil
+    if stage and newest ~= nil then
+        local pet_sprites = #pet.body + #pet.legs + 20 + 2 * letters_in(agent.contact.name) + letters_in(doing_of(agent) or "")
+        stage = lines_that_fit(newest_lines, talk_bottom - floor - 28 * u,
+            sprites_left() - rows_sprites - pet_sprites - 2 * HINT_SPRITES, u) == #newest_lines
+    end
+    -- Too long for this screen: it opens on its first page, once.
+    if newest ~= nil and not stage and not newest.mine and contact.opened ~= newest.id then
+        local others = 2 + letters_in(agent.contact.name) + (pet and #pet.body + #pet.legs + 20 or 1)
+            + math.min(letters_in(doing_of(agent) or status_of(agent)[1]), 40)
+        if lines_that_fit(newest_lines, talk_bottom - talk_top - 18 * u,
+            sprites_left() - rows_sprites - others - HINT_SPRITES, u) < #newest_lines then
+            contact.opened = newest.id
+            app.reading = { id = newest.id, line = 1 }
+            draw_page(agent, bubbles, x, top, w, bottom, u)
+            return
+        end
+    end
+    draw_agent(agent, x, top, u, not stage)
     if stage then
-        local floor = top + 164 * u
         UI.draw.rect(x, floor, w, 2 * u, ROW)
         draw_pet(agent, x + w / 2, floor, 4.5 * u, { size = 13 * u, width = w * 0.8 })
         talk_top = floor + 10 * u
     end
+    local y = rows_top
     for i = first, first + room - 1 do
-        draw_row(x, y, w, 32 * u, u, i == app.selected)
-        put(rows[i][1], x + 12 * u, y + 7 * u, 14 * u, WHITE, { max_width = w - 24 * u })
-        y = y + step
-    end
-    -- The conversation, from its last text up, while it fits.
-    local contact = contacts[agent.contact.id]
-    local talk = contact and contact.handle:get_thread() or {}
-    y = talk_bottom
-    for i = #talk, 1, -1 do
-        local text, mine = talk[i].text, talk[i].from == "player"
-        if not (mine and text == contact.open_reply) then
-            local lines, wide = lines_of(text, 14 * u, w * 0.72), 0
-            local fit = lines_that_fit(lines, y - talk_top, u)
-            if fit < #lines then
-                if y < talk_bottom or fit < 2 then
-                    return
-                end
-                lines = table.move(lines, #lines - fit + 1, #lines, 1, {}) -- the last text: its end, at least
-                lines[1] = "..."
-            end
-            local h = #lines * 18 * u + 14 * u
-            for _, line in ipairs(lines) do
-                wide = math.max(wide, UI.draw.measure(line, 14 * u))
-            end
-            wide, y = wide + 22 * u, y - h
-            local left = mine and x + w - wide or x
-            UI.draw.round_rect(left, y, wide, h, 12 * u, mine and MINE or THEIRS)
-            for n, line in ipairs(lines) do
-                put(line, left + 11 * u, y + (n - 1) * 18 * u + 6 * u, 14 * u, WHITE)
-            end
-            y = y - 7 * u
+        local lines = i == app.selected and picked or { rows[i][1] }
+        local h = (32 + (#lines - 1) * 18) * u
+        draw_row(x, y, w, h, u, i == app.selected)
+        for n, line in ipairs(lines) do
+            put(line, x + 12 * u, y + (7 + (n - 1) * 18) * u, TEXT * u, WHITE, { max_width = w - 24 * u })
         end
+        y = y + h + 6 * u
+    end
+    -- The conversation, from its last text up, while it fits. The rest is a page away.
+    app.above = nil
+    local hint = nil
+    y = talk_bottom
+    for i = #bubbles, 1, -1 do
+        local bubble = bubbles[i]
+        local lines = lines_of(bubble.text, TEXT * u, w * 0.72)
+        local fit = lines_that_fit(lines, y - talk_top - 18 * u, sprites_left() - HINT_SPRITES, u)
+        if fit < #lines then
+            app.above, hint = { id = bubble.id, line = #lines_of(bubble.text, READ_TEXT * u, w - 22 * u), up = true }, "Up: older texts"
+            if i == #bubbles then
+                app.above, hint = { id = bubble.id, line = 1 }, "Up: read it all"
+                if fit >= 2 then -- its end, at least
+                    lines = table.move(lines, #lines - fit + 1, #lines, 1, {})
+                    lines[1] = "..."
+                    y = y - (#lines * 18 + BUBBLE) * u
+                    draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
+                end
+            end
+            break
+        end
+        y = y - (#lines * 18 + BUBBLE) * u
+        draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
+        y = y - BUBBLE_GAP * u
+    end
+    if hint ~= nil then
+        put(hint, x + w / 2, talk_top, 13 * u, GREY, { align = "center" })
     end
 end
 

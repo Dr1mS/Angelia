@@ -33,7 +33,8 @@ ADDRESS = "ext:gta"
 MAX_CHOICES = 7    # the phone shows 8 replies, and the last one is the open reply
 MAX_LABEL = 63     # bytes, a limit of VISE
 MAX_TEXT = 240     # bytes, a limit of VISE
-MAX_PARTS = 6      # texts per message: a longer one is cut
+MAX_PARTS = 6      # texts per message: a longer one is cut on the phone, not in the app
+MAX_FULL = 8000    # bytes of a message in the app
 MAX_INBOX = 20     # messages handed to the game at once, the others follow
 MAX_WRITERS = 10  # agents remembered because they wrote
 FOLLOW_SECONDS = 1  # between two looks at the work of the agents
@@ -146,11 +147,14 @@ def for_game(msg, name="", icon=""):
         raise ValueError(f"The phone shows at most {MAX_CHOICES} choices, and your message has "
                          f"{len(choices)}. Ask again with fewer choices.")
     labels = [shorten(f"{i}) {c}", MAX_LABEL) for i, c in enumerate(choices, 1)]
+    full = text
     if any(label.endswith("…") for label in labels):  # a cut choice is readable in the text
+        full += "\n\n" + "\n".join(f"{i}) {c}" for i, c in enumerate(choices, 1))
         text += " " + " ".join(f"{i}) {c}" for i, c in enumerate(choices, 1))
     contact = {"id": contact_id(msg["from"]),
                "name": name or msg["from"], "subtitle": "Angelia", "icon": icon}
     return {"id": msg["id"], "contact": contact, "texts": split_texts(text) or ["…"],
+            "full": shorten(full.strip(), MAX_FULL) or "…",
             "choices": labels, "open_reply": OPEN_REPLY, "urgent": bool(URGENT_RE.match(msg["body"]))}, choices
 
 
