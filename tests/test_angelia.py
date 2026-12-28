@@ -1506,6 +1506,32 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('screen_texts() press("ENTER") hud(0) press("DOWN") press("BACKSPACE")')
         self.assertIn("Settings", self.lua.value("screen_texts()"))
 
+    def test_the_texts_do_not_blink_with_the_pet(self):
+        """The pet blinks and waves: the lines above the answers must not come and go with it."""
+        self.icons["claude"] = "angelia_claude_1.png"
+        state, doing = ["busy"], ["Edit"]
+        self.r.status = lambda: {"code_dd": state[0]}
+        self.r.doing = lambda keys: {key: doing[0] for key in keys}
+        self.open_app()
+        self.lua.run('press("ENTER")')
+        for letters in range(150, 330, 9):
+            question = letters % 2 == 0
+            self.d.incoming.put(msg(f"m{letters}", "ab " * (letters // 2) + ("Yes?\n1) Yes\n2) No" if question else "")))
+            self.rounds()
+            self.lua.run('screen_texts() press("ENTER")' if self.read_pages() else "")
+            for how in ("busy", "idle"):
+                state[0], seen = how, set()
+                for work in ("Edit", "Bash · a rather long description of the work"):
+                    doing[0], self.r.listed, self.r.followed = work, None, None
+                    self.rounds()
+                    for _ in range(12):
+                        texts = self.lua.value("screen_texts()")
+                        self.assertLessEqual(self.lua.value("sprites"), 360)
+                        seen.add(tuple(t for t in texts if t.startswith("ab") or t == "..."))
+                self.assertEqual(len(seen), 1, (letters, how, seen))
+            if question:
+                self.lua.run('press("ENTER")')
+
     def test_choices_leave_room_for_the_question(self):
         self.icons["claude"] = "angelia_claude_1.png"
         choices = "\n".join(f"{i}) A choice of a decent length, number {i}" for i in range(1, 8))

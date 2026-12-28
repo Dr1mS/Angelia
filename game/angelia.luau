@@ -1818,6 +1818,19 @@ local function draw_page(agent, bubbles, x, top, w, bottom, u)
     return true
 end
 
+-- The most sprites the top of a conversation takes. The pet moves and its work changes: with
+-- what they take in one frame, the last line of a text would come and go.
+local function sprites_on_top(agent, stage)
+    local pet, status = PETS[kind_of(agent)], status_of(agent)
+    local works = status == STATUS.busy and settings.doing ~= "off"
+    local most = 2 + letters_in(agent.contact.name) + letters_in(status[1])
+        + (pet and #pet.body + #pet.legs + #pet.arms + 8 or 1)
+    if stage then
+        return most + 2 + (works and 60 or 9) -- "Task done!"
+    end
+    return works and pet and math.max(most, most - letters_in(status[1]) + 40) or most
+end
+
 local function draw_talk(agent, x, top, w, bottom, u)
     local contact = contacts[agent.contact.id]
     local bubbles = talk_of(contact)
@@ -1856,19 +1869,15 @@ local function draw_talk(agent, x, top, w, bottom, u)
     local pet = PETS[kind_of(agent)]
     local floor = top + 164 * u
     local stage = room < 5 and pet ~= nil
+    local left = sprites_left() - rows_sprites - HINT_SPRITES
     if stage and newest ~= nil then
-        local pet_sprites = #pet.body + #pet.legs + 20 + 2 * letters_in(agent.contact.name) + letters_in(doing_of(agent) or "")
-        stage = lines_that_fit(newest_lines, talk_bottom - floor - 28 * u,
-            sprites_left() - rows_sprites - pet_sprites - 2 * HINT_SPRITES, u) == #newest_lines
+        stage = lines_that_fit(newest_lines, talk_bottom - floor - 28 * u, left - sprites_on_top(agent, true), u) == #newest_lines
     end
-    if unread and ready and not stage then
-        local others = 2 + letters_in(agent.contact.name) + (pet and #pet.body + #pet.legs + 20 or 1)
-            + math.min(letters_in(doing_of(agent) or status_of(agent)[1]), 40)
-        if lines_that_fit(newest_lines, talk_bottom - talk_top - 18 * u,
-            sprites_left() - rows_sprites - others - HINT_SPRITES, u) < #newest_lines then
-            open_page()
-            return
-        end
+    left = left - sprites_on_top(agent, stage)
+    if unread and ready and not stage
+        and lines_that_fit(newest_lines, talk_bottom - talk_top - 18 * u, left, u) < #newest_lines then
+        open_page()
+        return
     end
     draw_agent(agent, x, top, u, not stage)
     if stage then
@@ -1896,7 +1905,7 @@ local function draw_talk(agent, x, top, w, bottom, u)
         if lines == nil then
             break -- in the next frames
         end
-        local fit = lines_that_fit(lines, y - talk_top - 18 * u, sprites_left() - HINT_SPRITES, u)
+        local fit = lines_that_fit(lines, y - talk_top - 18 * u, left, u)
         if fit < #lines then
             app.above, hint = { id = bubble.id, up = true }, "Up: older texts" -- from its end
             if i == #bubbles then
@@ -1913,6 +1922,10 @@ local function draw_talk(agent, x, top, w, bottom, u)
         y = y - (#lines * 18 + BUBBLE) * u
         draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
         y = y - BUBBLE_GAP * u
+        left = left - BUBBLE_SPRITES
+        for _, line in ipairs(lines) do
+            left = left - letters_in(line)
+        end
     end
     if hint ~= nil then
         put(hint, x + w / 2, talk_top, 13 * u, GREY, { align = "center" })
