@@ -481,6 +481,44 @@ class Setup(unittest.TestCase):
         self.assertEqual(self.find(typed=f'"{first}" '), first)
         self.assertEqual(self.find(), first)
 
+    def test_address_left_by_an_old_relay(self):
+        def peer(pid):
+            return self.file("bridge", "peers", "ext-gta.json", text=json.dumps({"address": "ext:gta", "pid": pid}))
+
+        def left(path):
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)["pid"]
+        sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+        other = subprocess.Popen(sleep)
+        old = subprocess.Popen(sleep + ["watch", "ext:gta"])
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in (other, old)])
+        asked = []
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_HOME": os.path.join(self.d, "bridge")}), \
+                mock.patch("builtins.print"), mock.patch.object(relay.sys, "stdin") as stdin:
+            relay.free_address(asked.append)  # Diaulos never used
+            # Its number went to another program, which is not touched.
+            path = peer(other.pid)
+            relay.free_address(asked.append)
+            self.assertEqual((left(path), other.poll(), asked), (None, None, []))
+            # What cannot be known is left alone, and so is a relay when nobody can answer.
+            peer(other.pid)
+            with mock.patch.object(relay, "command_of", return_value=None):
+                relay.free_address(asked.append)
+            self.assertEqual(left(path), other.pid)
+            peer(old.pid)
+            stdin.isatty.return_value = False
+            relay.free_address(asked.append)
+            self.assertEqual((left(path), old.poll(), asked), (old.pid, None, []))
+            # A real one is closed once the player agrees.
+            stdin.isatty.return_value = True
+            relay.free_address(asked.append)
+            self.assertEqual((left(path), len(asked)), (None, 1))
+            old.wait(10)
+            # Nothing has that number any more.
+            peer(old.pid)
+            relay.free_address(asked.append)
+            self.assertEqual((left(path), len(asked)), (None, 1))
+
     def test_diaulos_installed_or_as_a_plugin(self):
         env = {"AGENT_BRIDGE_HOME": os.path.join(self.d, "bridge"), "CLAUDE_CONFIG_DIR": os.path.join(self.d, "claude")}
         with mock.patch.dict(os.environ, env):

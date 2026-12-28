@@ -23,6 +23,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -342,6 +343,65 @@ class Diaulos:
     def stop(self):
         if self.alive():
             self.watcher.terminate()
+
+
+def command_of(pid):
+    """The command line of a process: "" when there is none to read, None when it cannot be known."""
+    if os.name != "nt":
+        try:
+            with open(f"/proc/{pid}/cmdline", encoding="utf-8", errors="replace") as f:
+                return f.read().replace("\0", " ")
+        except FileNotFoundError:
+            return "" if os.path.isdir("/proc/self") else None
+        except OSError:
+            return None
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop).CommandLine"],
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None if done.returncode else done.stdout.strip()
+
+
+def free_address(ask=input):
+    """Take the address back from a relay that did not end well.
+
+    A relay whose window is closed has no time to tell Diaulos, which keeps the number of its
+    process. Windows gives that number to another program later, and Diaulos takes that program
+    for the old relay. Only a process that watches this very address is ever closed, and only
+    if the player agrees.
+    """
+    home = os.environ.get("AGENT_BRIDGE_HOME") or os.path.expanduser("~/.agent-bridge")
+    path = os.path.join(home, "peers", ADDRESS.replace(":", "-") + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            peer = json.load(f)
+        pid = peer["pid"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    command = command_of(pid)
+    if command is None:
+        return
+    if ADDRESS in command and "watch" in command:
+        if not sys.stdin or not sys.stdin.isatty():
+            return  # Diaulos says that it is taken
+        print("Another relay is already running, maybe in another window.", flush=True)
+        try:
+            ask("Press Enter to close it and go on here, or close this window to keep it. ")
+        except EOFError:
+            return
+        if command_of(pid) != command:
+            return free_address(ask)  # it changed in the meantime
+        os.kill(pid, signal.SIGTERM)  # its relay stops by itself
+        print("other relay closed", flush=True)
+    peer.update(pid=None, gone=True)
+    with open(path + ".angelia.tmp", "w", encoding="utf-8") as f:
+        json.dump(peer, f)
+    os.replace(path + ".angelia.tmp", path)
 
 
 WORK_SECONDS = 600  # a turn with nothing new for that long is over: its program was closed
@@ -894,6 +954,7 @@ def main():
     if args.clear:
         relay.clear()
         print("conversations cleared", flush=True)
+    free_address()
     diaulos.listen()
     print(f"Relay ready. Agents write to {ADDRESS}.", flush=True)
     linked, last = None, time.monotonic()
