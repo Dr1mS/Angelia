@@ -38,6 +38,8 @@ MAX_PARTS = 6      # texts per message: a longer one is cut on the phone, not in
 MAX_FULL = 8000    # bytes of a message in the app
 MAX_INBOX = 20     # messages handed to the game at once, the others follow
 MAX_WRITERS = 10  # agents remembered because they wrote
+HOLD_SECONDS = 24 * 3600  # how long an answer waits for a Claude session that sleeps
+HOLD_RETRY_SECONDS = 10
 FOLLOW_SECONDS = 1  # between two looks at the work of the agents
 OPEN_REPLY = "Something else..."
 OPEN_REPLY_MAX = 200  # bytes
@@ -602,10 +604,13 @@ class Relay:
         self.background, self.status, self.doing = in_background, agents_status, agents_doing
         self.followed = None  # when the work of the agents was last looked at
         self.told = set()  # the agents that know the player is busy
+        self.awake = {}  # {address: project folder} of the Claude sessions seen since the relay started
+        self.retried = None  # when the held answers were last tried
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
+        # "held": the answers kept for a Claude session that sleeps, with "since".
         # "cleared": how many times the player started over, so that the game does too.
-        self.state = {"messages": [], "replies": [], "taken": [], "writers": [], "cleared": 0}
+        self.state = {"messages": [], "replies": [], "held": [], "taken": [], "writers": [], "cleared": 0}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.state.update(json.load(f))
@@ -613,7 +618,8 @@ class Relay:
 
     def clear(self):
         """Start over: no conversation left, here or in the game, and nothing waiting."""
-        self.state = {"messages": [], "replies": [], "taken": [], "writers": [], "cleared": self.state["cleared"] + 1}
+        self.state = {"messages": [], "replies": [], "held": [], "taken": [], "writers": [],
+                      "cleared": self.state["cleared"] + 1}
         self.save()
 
     def save(self):
@@ -653,6 +659,10 @@ class Relay:
         # Our own address is no agent, and a paired machine is only reached through a session.
         reached = {a: s for a, s in self.sessions.items()
                    if a != ADDRESS and (not a.startswith("remote:") or "/" in a)}
+        # The Claude app stops a session that has nothing to do, and Diaulos no longer lists it.
+        # It comes back with the same address: the player can still write to it.
+        self.awake.update({a: folder for a, (folder, _) in reached.items() if a.startswith("claude:")})
+        reached.update({a: (folder, "no process") for a, folder in self.awake.items() if a not in reached})
         names = contact_names({a: folder for a, (folder, _) in reached.items()}, self.chosen)
         status = self.status() if reached else {}
         doing = self.doing([key for key, how in status.items() if how == "busy"]) if follows else {}
@@ -800,10 +810,37 @@ class Relay:
             self.state["replies"].pop(0)
             if sent:
                 print(f"reply delivered to {reply['to']}", flush=True)
+            elif reply["to"].startswith("claude:"):
+                if all(held["to"] != reply["to"] for held in self.state["held"]):
+                    self.say(reply, "I am asleep. Your message is kept, and I get it when I wake up.")
+                self.state["held"].append({**reply, "since": time.time()})
             else:
-                self.state["messages"].append({
-                    "id": reply["message"] + "-failed", "from": reply["to"],
-                    "body": "Your reply was not delivered: this session is closed."})
+                self.say(reply, "Your reply was not delivered: this session is closed.")
+            self.save()
+        self.deliver_held()
+
+    def say(self, reply, text):
+        """A text in the conversation of the agent that did not get `reply`."""
+        self.state["messages"].append({"id": reply["message"] + "-failed", "from": reply["to"], "body": text})
+
+    def deliver_held(self):
+        """Try the kept answers again, in their order, until their session wakes up."""
+        if not self.state["held"] or self.retried is not None and \
+                time.monotonic() - self.retried < HOLD_RETRY_SECONDS:
+            return
+        self.retried = time.monotonic()
+        asleep = set()
+        for reply in list(self.state["held"]):
+            if reply["to"] in asleep:
+                continue
+            if self.diaulos.send(reply["to"], reply["body"]):
+                print(f"kept reply delivered to {reply['to']}", flush=True)
+            elif time.time() - reply["since"] < HOLD_SECONDS:
+                asleep.add(reply["to"])
+                continue
+            else:
+                self.say(reply, "Your message was not delivered: this session did not come back.")
+            self.state["held"].remove(reply)
             self.save()
 
     def step(self):

@@ -935,7 +935,8 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(to, "claude:code-dd")
         self.assertIn("m1", body)
         self.assertTrue(body.endswith("2) The docs"))
-        self.assertEqual(self.r.state, {"messages": [], "replies": [], "taken": [], "writers": ["claude:code-dd"], "cleared": 0})
+        self.assertEqual(self.r.state, {"messages": [], "replies": [], "held": [], "taken": [],
+                                        "writers": ["claude:code-dd"], "cleared": 0})
 
     def test_open_reply(self):
         self.d.incoming.put(msg("m1"))
@@ -1697,7 +1698,46 @@ class RoundTrip(unittest.TestCase):
         self.d.closed = True
         self.lua.run("pick(1, 1)")
         self.rounds()
+        self.assertIn("asleep", self.texts()[-1])
+        # The answer is kept, also when the relay restarts, and leaves once.
+        self.r = self.relay()
+        self.rounds()
+        self.assertEqual((self.d.sent, len(self.r.state["held"])), ([], 1))
+        self.assertEqual(sum("asleep" in text for text in self.texts()), 1)
+        self.d.closed, self.r.retried = False, None
+        self.rounds()
+        self.assertTrue(self.d.sent[0][1].endswith("1) The tests"))
+        self.assertEqual((len(self.d.sent), self.r.state["held"]), (1, []))
+
+    def test_session_that_never_comes_back(self):
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.d.closed = True
+        self.lua.run("pick(1, 1)")
+        self.rounds()
+        self.r.state["held"][0]["since"] -= relay.HOLD_SECONDS
+        self.r.retried = None
+        self.rounds()
+        self.assertIn("did not come back", self.texts()[-1])
+        self.assertEqual(self.r.state["held"], [])
+
+    def test_closed_session_of_another_kind(self):
+        self.d.incoming.put(msg("m1", sender="codex:abc"))
+        self.rounds()
+        self.d.closed = True
+        self.lua.run("pick(1, 1)")
+        self.rounds()
         self.assertIn("not delivered", self.texts()[-1])
+
+    def test_sleeping_session_stays_in_the_app(self):
+        self.rounds()
+        self.open_app()
+        self.rounds()
+        self.assertIn("claude:other_one", [a["address"] for a in self.r.agents])
+        del self.d.live["claude:other_one"]
+        self.r.listed = None
+        self.rounds()
+        self.assertEqual({a["address"]: a["status"] for a in self.r.agents}["claude:other_one"], "asleep")
 
     def test_phone_refuses(self):
         self.lua.run("phone.refuse = true")
