@@ -26,7 +26,7 @@ In ancient Greek, *angelia* (ἀγγελία) is the message, the news someone b
 and back.
 
 Status: the first round trip worked in the game on December 27, 2026, on a single PC
-(Windows 11, GTA 6 1.0.2.1). It now runs there with Tequila 0.8.0 in native mode and a VISE
+(Windows 11, GTA 6 1.0.2.1). It now runs there with Tequila 1.0.0 in native mode and a VISE
 1.2.0 patched for the first two [Limits](#limits). It has not been tried anywhere else.
 Texts, replies, the reply window, banners and the app drawn on the phone all work in the game,
 with Claude Code, Codex and Antigravity.
@@ -206,7 +206,8 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
   ([VISE issue 554](https://github.com/letilav0/VISE/issues/554)).
 - In the Messages app, two conversations of agents do not open one after the other: open one
   of the game's own in between, or take the phone out again. This comes from VISE (up to 1.2.0), not
-  from the mod. The Angelia app has no such limit: go from one agent to the next there.
+  from the mod. VISE 1.2.1 has the fix, not tried with Angelia yet. The Angelia app has no such
+  limit: go from one agent to the next there.
 - The app takes the phone's screen while it is open. The game's own button hints stay in the
   corner. If no phone is found in the character's hand, the app shows as a panel on the left.
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame

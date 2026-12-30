@@ -317,7 +317,7 @@ class PhoneKeys(ReplyWindow):
 
 
 def open_reply(ask):
-    return PhoneKeys({"max": ask["max"]}) if ask["phone"] else ReplyWindow(ask)
+    return PhoneKeys({"max": ask["max"], "folder": ask["folder"]}) if ask["phone"] else ReplyWindow(ask)
 
 
 def can_open_windows():
@@ -860,7 +860,9 @@ class Relay:
             if about:
                 name, address, question = about
                 icon = os.path.join(os.path.dirname(self.game.inbox), self.game.icon(address))
+                scripts = os.path.dirname(os.path.abspath(self.game.inbox))
                 self.window = number, int(request), self.open_window({
+                    "folder": os.path.dirname(scripts),
                     "name": name, "question": question, "icon": icon, "max": OPEN_REPLY_MAX,
                     "phone": self.game.read().get("on_phone") == number})
                 return

@@ -407,6 +407,17 @@ class PhoneKeysTest(unittest.TestCase):
         self.assertEqual(tap(0x32, 0x32, 0x41, 0x41), "éa")  # full
         self.assertEqual(writer.text, "éa")
 
+    def test_only_the_game_loses_the_keyboard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertTrue(phone_keys.is_inside(os.path.join(folder, "native", "tequila.exe"), folder))
+            self.assertTrue(phone_keys.is_inside(os.path.join(folder, "vodka.exe"), folder + os.sep))
+            self.assertFalse(phone_keys.is_inside(folder + "2" + os.sep + "browser.exe", folder))
+        if os.name == "nt":
+            _, kernel32 = phone_keys.windows()
+            home = os.path.dirname(getattr(sys, "_base_executable", sys.executable))
+            self.assertTrue(phone_keys.runs_from(kernel32, os.getpid(), home))
+            self.assertFalse(phone_keys.runs_from(kernel32, os.getpid(), os.path.join(home, "nowhere")))
+
     def test_which_keys_are_taken(self):
         taken = phone_keys.Taken({0x0D})
         self.assertFalse(taken(0x0D, True, True))  # the Enter that opened it repeats, then goes up
@@ -1287,6 +1298,7 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("One moment...", self.lua.value("screen_texts()"))
         self.rounds()
         self.assertTrue(self.windows[0].ask["phone"])
+        self.assertTrue(os.path.samefile(self.windows[0].ask["folder"], os.path.dirname(os.path.dirname(self.r.game.inbox))))
         self.show("\x02")
         self.assertIn("Enter: send, Esc: cancel", self.lua.value("screen_texts()"))
         self.show("v^ê €@\N{GRINNING FACE}")

@@ -3,9 +3,12 @@ seeing the keys.
 
 While the player writes, and only then, it takes the keys that would reach the game. Each thing
 typed goes to the mod as presses of keys that no keyboard has, which nothing else listens to:
-the mod can show it at once. The relay starts this as a program of its own, gives it a JSON object on stdin
-({"max"}), and reads {"text"} on stdout. An empty text means the player gave up. It stops when its
-stdin closes: with the relay, at the latest.
+the mod can show it at once. The relay starts this as a program of its own, gives it a JSON object
+on stdin ({"max", "folder"}), and reads {"text"} on stdout. An empty text means the player gave up.
+It stops when its stdin closes: with the relay, at the latest.
+
+It only starts when the window in front belongs to a program of the game's `folder`: a player who
+just went to another window must keep the keyboard there.
 
 Nothing is kept: the text only goes to the relay. When this program ends, for any reason,
 Windows gives the keyboard back.
@@ -130,6 +133,11 @@ def windows():
     user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(Input), ctypes.c_int]
     kernel32.GetModuleHandleW.restype = ctypes.c_void_p
     kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_wchar_p,
+                                                    ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     return user32, kernel32
 
 
@@ -138,6 +146,22 @@ def front(user32):
     process = wintypes.DWORD()
     thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(process))
     return thread, process.value
+
+
+def runs_from(kernel32, process, folder):
+    """Whether the program of that process is in `folder`, or in one of its folders."""
+    handle = kernel32.OpenProcess(0x1000, False, process)  # only what it is, not its memory
+    if not handle:
+        return False
+    path, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+    found = kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
+    kernel32.CloseHandle(handle)
+    return bool(found) and is_inside(path.value, folder)
+
+
+def is_inside(path, folder):
+    path, folder = (os.path.normcase(os.path.realpath(p)) for p in (path, folder))
+    return path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
 def press(user32, keys):
@@ -160,9 +184,12 @@ def translator(user32, layout):
     return translate
 
 
-def run(most, stopped):
+def run(most, folder, stopped):
     user32, kernel32 = windows()
     thread, game = front(user32)
+    if not runs_from(kernel32, game, folder):
+        print("typing on the phone: the game is not in front, so the keyboard was not taken", file=sys.stderr)
+        return ""
     writer = Writer(translator(user32, user32.GetKeyboardLayout(thread)), most, bool(user32.GetKeyState(CAPS) & 1))
     held = [code for code in range(1, 256) if user32.GetAsyncKeyState(code) & 0x8000]
     taken, typed, showing = Taken(held), collections.deque(), collections.deque([READY])
@@ -221,7 +248,7 @@ def main():
         stopped.set()
 
     threading.Thread(target=wait_for_the_end, daemon=True).start()
-    text = run(ask["max"], stopped) if os.name == "nt" else ""
+    text = run(ask["max"], ask["folder"], stopped) if os.name == "nt" else ""
     sys.stdout.buffer.write(json.dumps({"text": text}).encode("utf-8"))
     sys.stdout.flush()
     os._exit(0)  # the thread above still waits
