@@ -213,8 +213,11 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
 - The reply window needs the game in borderless or windowed mode.
 - When you type on the phone, the game does not react to your keys, but nothing keeps them from
   your launcher and your other mods: a letter that opens a menu there still opens it. In VODKA
-  Continued, for one, V opens the map. That is why the window is the first choice. Caps Lock
-  has no effect there, and a change of keyboard layout needs a restart of the relay.
+  Continued and Tequila, for two, V opens the map. In Tequila, the `]` key (`^` on a French
+  keyboard) also raises your aim sensitivity, and that is saved: `AimSensitivity` in F10 >
+  Controls puts it back. Backspace can open the menu of another mod. That is why the window is
+  the first choice. Caps Lock has no effect there, and a change of keyboard layout needs a
+  restart of the relay.
 - What an agent is doing is only known for the Claude Code, Codex and Antigravity sessions on
   this PC. The relay reads it from the journals these programs already keep there, a second or
   so late. A turn with nothing new for 10 minutes counts as over for Codex and Antigravity.
