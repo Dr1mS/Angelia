@@ -659,7 +659,7 @@ local function finish_open_reply(contact, message, text)
     answer(message, text)
 end
 
-local write_on_phone, run_writing -- further down
+local write_on_phone, run_writing, tell_writing -- further down
 
 -- Ask the player for a text: `finish` gets "" when they give up.
 -- A controller types on the screen. A keyboard types in the relay's window: here, its keys
@@ -1233,6 +1233,19 @@ do
         done.finish(text)
         if done.back then
             set_app(false)
+        end
+    end
+
+    -- For native/angelia_keys.c: a count that rises every second while a text is typed, then false.
+    local count, since = vise.storage.get("writing") and 0 or nil, 0
+    function tell_writing(dt)
+        since = since + dt
+        if writing == nil and count ~= nil then
+            count = nil
+            vise.storage.set("writing", false)
+        elseif writing ~= nil and (count == nil or since >= 1) then
+            count, since = (count or 0) + 1, 0
+            vise.storage.set("writing", count)
         end
     end
 
@@ -2184,6 +2197,7 @@ vise.on_tick(function(dt)
         end
     end
     run_app(dt)
+    tell_writing(dt)
     since_poll = since_poll + dt
     if since_poll >= POLL_SECONDS then
         watch_player(since_poll)

@@ -213,7 +213,8 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
 - When you type on the phone, the game does not react to your keys, but nothing keeps them from
   your launcher and your other mods: a letter that opens a menu there still opens it. In VODKA
   Continued, for one, V opens the map. That is why the window is the first choice. Caps Lock
-  has no effect there, and a change of keyboard layout needs a restart of the relay.
+  has no effect there, and a change of keyboard layout needs a restart of the relay. To keep the
+  keys from them, see [Quiet keys](#quiet-keys).
 - What an agent is doing is only known for the Claude Code, Codex and Antigravity sessions on
   this PC. The relay reads it from the journals these programs already keep there, a second or
   so late. A turn with nothing new for 10 minutes counts as over for Codex and Antigravity.
@@ -221,6 +222,18 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
   conversation again with its last 6 texts before it is full.
 - VISE and Angelia do not show in Tequila Launcher's Mods tab, which only lists the `.dll`
   and `.asi` files of its `mods` folder. They work all the same.
+
+<a name="quiet-keys"></a>
+
+## Quiet keys (optional)
+
+`native/angelia_keys.c` is a small DLL for those who type on the phone. While you type, the
+launcher and the mods of its `mods` folder do not get the keys. The rest of the time it changes
+nothing. The other scripts of VISE still get them.
+
+It was tried with VODKA Continued 1.1.4 only, not with Tequila. To use it, close the game, run
+`native/build.cmd` (it needs Visual Studio's C++ build tools), and put `angelia_keys.dll` in the
+launcher's `mods` folder. `angelia_keys.log`, next to it, says what it found.
 
 ## Why files and not a port
 
@@ -247,6 +260,7 @@ off. `enable_luau_watch` must stay `true` in `vise.ini`.
 | The app lists the agents | `relay.py`: `Relay.look`, then `run_app` and `draw_app` in `angelia.luau` |
 | A pet says what its agent is doing | `relay.py`: `agents_doing`, `describe`, then `draw_pet` in `angelia.luau` |
 | A text waits for the end of a mission | `angelia.luau`: `watch_player`, `next_banner`; `relay.py`: `Relay.tell_busy` |
+| The keys are kept from the launcher and its mods | `tell_writing` in `angelia.luau`, then `native/angelia_keys.c`, if you installed it |
 | The mod writes it to `scripts/.data/angelia.json` | `angelia.luau`: `publish`, with `vise.storage` |
 | The relay reads it | `relay.py`: `Game.read`, `Relay.collect` |
 | The reply wakes the session | `relay.py`: `Diaulos.send`, then `bridge.py send` |
@@ -254,7 +268,8 @@ off. `enable_luau_watch` must stay `true` in `vise.ini`.
 ## Uninstall
 
 Stop the relay, then delete the files whose name starts with `angelia` and
-`.data/angelia.json` from VISE's `scripts` folder.
+`.data/angelia.json` from VISE's `scripts` folder, and `angelia_keys.dll` from the launcher's
+`mods` folder if you put it there.
 
 ## License
 

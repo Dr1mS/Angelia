@@ -1219,6 +1219,21 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(self.lua.value("store.state.app"))
         self.assertEqual(self.d.sent, [])
 
+    def test_tells_when_a_text_is_typed(self):
+        self.on_the_phone()
+        self.open_app()
+        self.assertTrue(self.lua.value("store.writing == nil"))
+        self.lua.run('press("ENTER") press("ENTER") tick(0.02)')
+        self.assertEqual(self.lua.value("store.writing"), 1)
+        self.lua.run("for _ = 1, 125 do tick(0.02) end")
+        self.assertEqual(self.lua.value("store.writing"), 3)
+        self.hit(0x1B)
+        self.assertIs(self.lua.value("store.writing"), False)
+        self.lua.run("store.writing = 7")  # the game closed in the middle of a text
+        self.vise.restart()
+        self.lua.run("tick(0.02)")
+        self.assertIs(self.lua.value("store.writing"), False)
+
     def test_writing_stops_with_its_agent(self):
         self.on_the_phone()
         self.open_app()
