@@ -127,7 +127,9 @@ Steps:
 5. Pick a reply. **Something else...** opens a small window over the game, where you type:
    Enter sends, Esc cancels. The window takes the keyboard, so the game and its overlays
    should not react to what you type. With a controller, an on-screen keyboard opens instead:
-   D-pad and A type, X deletes, Y sends, B cancels.
+   D-pad and A type, X deletes, Y sends, B cancels. To type in the conversation itself, open
+   **Settings** in the app and set **Type your texts** to "On the phone": it knows the layout
+   and the accents of your keyboard. See [Limits](#limits) first.
 6. Open **Angelia** on the phone's home screen to see every session Diaulos can reach, and
    whether it is working, ready or waiting for your answer. Up and Down move, Enter opens,
    Backspace goes back (D-pad, A and B on a controller). **Write a message...** starts a
@@ -208,6 +210,10 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
   for all mods. That is about 300 letters: a longer conversation is read page by page.
 - The reply window needs the game in borderless or windowed mode.
+- When you type on the phone, the game does not react to your keys, but nothing keeps them from
+  your launcher and your other mods: a letter that opens a menu there still opens it. In VODKA
+  Continued, for one, V opens the map. That is why the window is the first choice. Caps Lock
+  has no effect there, and a change of keyboard layout needs a restart of the relay.
 - What an agent is doing is only known for the Claude Code, Codex and Antigravity sessions on
   this PC. The relay reads it from the journals these programs already keep there, a second or
   so late. A turn with nothing new for 10 minutes counts as over for Codex and Antigravity.
@@ -237,7 +243,7 @@ off. `enable_luau_watch` must stay `true` in `vise.ini`.
 | The library hands it to the phone | VISE, `scripts/lib/phone_comms.luau`: `native_sms_sync`, `native_sms_sync_replies` |
 | VISE fills the Messages app | natives `VISE::_SMS_SEND` and `VISE::_SMS_SET_REPLIES`, `core/src/phone_comms.cpp` and `core/src/game_ui.cpp` |
 | Your choice is picked up on a tick | `phone_comms.luau`: `poll_native_messenger`, then `on_reply` in `angelia.luau` |
-| An open reply is typed | `relay/reply_window.py`, opened by `Relay.ask`; with a controller, `open_keyboard` in `angelia.luau`, with `UI.keyboard` from VISE's `ui_kit` |
+| An open reply is typed | `relay/reply_window.py`, opened by `Relay.ask`; with a controller, `open_keyboard` in `angelia.luau`, with `UI.keyboard` from VISE's `ui_kit`; on the phone, `run_writing` in `angelia.luau`, with the keys of `typing_keys` in `relay.py` |
 | The app lists the agents | `relay.py`: `Relay.look`, then `run_app` and `draw_app` in `angelia.luau` |
 | A pet says what its agent is doing | `relay.py`: `agents_doing`, `describe`, then `draw_pet` in `angelia.luau` |
 | A text waits for the end of a mission | `angelia.luau`: `watch_player`, `next_banner`; `relay.py`: `Relay.tell_busy` |
