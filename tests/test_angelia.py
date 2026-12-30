@@ -10,6 +10,7 @@ import ctypes
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -672,6 +673,34 @@ class Journals(unittest.TestCase):
         self.assertEqual(doing(prompt, helper), "")
         self.assertEqual(relay.agents_doing([]), {})
 
+    def test_archived_in_vscode(self):
+        os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
+        os.environ["APPDATA"] = self.home
+        archived = relay.ArchivedSessions()
+        for number, name in (("s1", "My session"), ("s2", "Other")):
+            self.journal(".claude", "sessions", number + ".json", lines=[{"name": name, "sessionId": number}])
+        self.assertEqual(archived(), set())  # no VS Code on this PC
+        path = os.path.join(self.home, "Code", "User", "globalStorage", "state.vscdb")
+        os.makedirs(os.path.dirname(path))
+        ages = iter(range(100, 0, -1))
+
+        def archive(value):
+            base = sqlite3.connect(path)
+            with base:
+                base.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+                base.execute("INSERT INTO ItemTable VALUES ('Anthropic.claude-code', ?)", (value,))
+            base.close()
+            os.utime(path, (time.time() - next(ages),) * 2)
+            return archived()
+        self.assertEqual(archive(json.dumps({"hiddenSessionIds": ["s1", "s9"]})), {"my_session"})
+        os.remove(os.path.join(self.home, ".claude", "sessions", "s1.json"))
+        self.assertEqual(archived(), {"my_session"})  # closed, and still archived
+        self.assertEqual(archive(json.dumps({"hiddenSessionIds": ["s2"]})), {"other"})
+        for unknown in ("{}", "[]", '{"hiddenSessionIds": 3}'):
+            self.assertEqual(archive(unknown), set())
+        archive(json.dumps({"hiddenSessionIds": ["s2"]}))
+        self.assertEqual(archive("cut"), {"other"})  # being written: what was read last
+
     def test_what_codex_and_antigravity_do(self):
         def codex(name, given):
             self.journal(".codex", "sessions", "2026", "12", "27", "rollout-x-330632d37698.jsonl", lines=[
@@ -691,7 +720,7 @@ class RoundTrip(unittest.TestCase):
         self.folder = folder.name
         self.vise = FakeVise(self.folder)
         self.lua = self.vise.lua
-        self.doing = {}
+        self.doing, self.archived = {}, set()
         self.addCleanup(setattr, relay, "FOLLOW_SECONDS", relay.FOLLOW_SECONDS)
         relay.FOLLOW_SECONDS = 0
         self.d, self.icons = FakeDiaulos(), {"claude": "claude_1.png", "default": "default_1.png"}
@@ -700,7 +729,7 @@ class RoundTrip(unittest.TestCase):
     def relay(self):
         r = relay.Relay(self.d, relay.Game(self.vise.scripts, self.icons, AZERTY), os.path.join(self.folder, "state.json"))
         r.background, r.status = (lambda work: work()), lambda: {"code_dd": "busy"}
-        r.doing = lambda busy: self.doing
+        r.doing, r.archived = lambda busy: self.doing, lambda: self.archived
         return r
 
     def rounds(self, n=3):
@@ -1212,6 +1241,26 @@ class RoundTrip(unittest.TestCase):
         self.r = self.relay()
         self.rounds(6)
         self.assertIn("Codex", self.lua.value("screen_texts()"))
+
+    def test_app_leaves_out_the_archived_sessions(self):
+        self.open_app()
+        self.assertIn("2 agents", self.lua.value("screen_texts()"))
+        self.archived.add("code_dd")
+        self.rounds()
+        texts = self.lua.value("screen_texts()")
+        self.assertIn("1 agent", texts)
+        self.assertNotIn("Working", texts)
+        self.d.incoming.put(msg("m1"))  # it can still write to the player
+        self.rounds()
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("1 agent", self.lua.value("screen_texts()"))
+        del self.d.live["claude:code-dd"]  # nor does it come back as one that sleeps
+        self.r.listed = None
+        self.rounds()
+        self.assertIn("1 agent", self.lua.value("screen_texts()"))
+        self.archived.clear()
+        self.rounds()
+        self.assertIn("2 agents", self.lua.value("screen_texts()"))
 
     def test_app_keeps_its_presses_from_the_phone(self):
         back, accept, focus = 0xDE4D21CB, 0xE15DE0A1, 0x1234

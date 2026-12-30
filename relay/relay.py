@@ -15,15 +15,18 @@ saves for the mod. No port is opened.
 Python 3.8 or later, standard library only.
 """
 import argparse
+import contextlib
 import ctypes
 import filecmp
 import glob
 import hashlib
 import json
 import os
+import pathlib
 import queue
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -438,6 +441,38 @@ def claude_status():
     return {name: "busy" if session.get("status") == "busy" else "idle" for name, session in claude_sessions().items()}
 
 
+class ArchivedSessions:
+    """The Claude Code sessions archived in VS Code. Archiving one only hides it there: its
+    process goes on, so Diaulos still lists it."""
+
+    def __init__(self, path=None):
+        self.path = path or os.path.join(os.environ.get("APPDATA", ""), "Code", "User", "globalStorage", "state.vscdb")
+        self.ids = {}  # name -> session id, also of the sessions that have closed since
+        self._stamp, self._archived = None, []
+
+    def __call__(self):
+        """Their names, as claude_sessions() writes them."""
+        self.ids.update({name: session.get("sessionId") for name, session in claude_sessions().items()})
+        archived = self._read()
+        return {name for name, number in self.ids.items() if number in archived}
+
+    def _read(self):
+        # Not a documented place: if it changes, no session is hidden.
+        try:
+            info = os.stat(self.path)
+            if (info.st_mtime_ns, info.st_size) != self._stamp:
+                uri = pathlib.Path(self.path).as_uri() + "?mode=ro"
+                with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as base:
+                    row = base.execute("SELECT value FROM ItemTable WHERE key = 'Anthropic.claude-code'").fetchone()
+                kept = json.loads(row[0]) if row else None
+                archived = kept.get("hiddenSessionIds") if isinstance(kept, dict) else None
+                self._archived = archived if isinstance(archived, list) else []
+                self._stamp = (info.st_mtime_ns, info.st_size)
+        except (OSError, ValueError, sqlite3.Error):
+            pass  # no VS Code, or it is writing the file: keep what was read last
+        return self._archived
+
+
 def last_lines(path):
     """The last lines of a journal of JSON lines, the newest first."""
     with open(path, "rb") as f:
@@ -602,6 +637,7 @@ class Relay:
         self.agents = []  # what the app lists
         self.listed = None  # when the last list was asked for
         self.background, self.status, self.doing = in_background, agents_status, agents_doing
+        self.archived = ArchivedSessions()
         self.followed = None  # when the work of the agents was last looked at
         self.told = set()  # the agents that know the player is busy
         self.awake = {}  # {address: project folder} of the Claude sessions seen since the relay started
@@ -663,6 +699,9 @@ class Relay:
         # It comes back with the same address: the player can still write to it.
         self.awake.update({a: folder for a, (folder, _) in reached.items() if a.startswith("claude:")})
         reached.update({a: (folder, "no process") for a, folder in self.awake.items() if a not in reached})
+        archived = self.archived()
+        reached = {a: s for a, s in reached.items()
+                   if not (a.startswith("claude:") and plain_name(a.partition(":")[2]) in archived)}
         names = contact_names({a: folder for a, (folder, _) in reached.items()}, self.chosen)
         status = self.status() if reached else {}
         doing = self.doing([key for key, how in status.items() if how == "busy"]) if follows else {}

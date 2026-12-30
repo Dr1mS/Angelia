@@ -131,7 +131,8 @@ Steps:
 6. Open **Angelia** on the phone's home screen to see every session Diaulos can reach, and
    whether it is working, ready or waiting for your answer. Up and Down move, Enter opens,
    Backspace goes back (D-pad, A and B on a controller). **Write a message...** starts a
-   conversation from the game.
+   conversation from the game. A Claude Code session you archived in VS Code is left out, until
+   you unarchive it.
 7. In the app, a message too long for the screen opens on its first page: Down reads on, up to
    the answers, and Up goes back, to the older texts too. Enter goes straight to the answers.
 
@@ -211,6 +212,9 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
 - What an agent is doing is only known for the Claude Code, Codex and Antigravity sessions on
   this PC. The relay reads it from the journals these programs already keep there, a second or
   so late. A turn with nothing new for 10 minutes counts as over for Codex and Antigravity.
+- The archived sessions are read from VS Code's own settings (`state.vscdb`, never written to).
+  The Claude Code extension does not document that place: if it changes, they show again. An
+  archived session that writes to you still reaches the Messages app.
 - VISE keeps 16 texts per conversation, and shows wrong ones past that. Angelia starts the
   conversation again with its last 6 texts before it is full.
 - VISE and Angelia do not show in Tequila Launcher's Mods tab, which only lists the `.dll`
