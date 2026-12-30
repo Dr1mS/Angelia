@@ -262,6 +262,12 @@ off. `enable_luau_watch` must stay `true` in `vise.ini`.
 Stop the relay, then delete the files whose name starts with `angelia` and
 `.data/angelia.json` from VISE's `scripts` folder.
 
+## Contributors
+
+- [lCoNDel](https://github.com/lcondel): typing on the phone itself
+  ([#2](https://github.com/Dr1mS/Angelia/pull/2)), and leaving out the sessions archived in
+  VS Code ([#1](https://github.com/Dr1mS/Angelia/pull/1)).
+
 ## License
 
 [Apache-2.0](LICENSE). The mod calls [VISE](https://github.com/letilav0/VISE) (MIT) and
