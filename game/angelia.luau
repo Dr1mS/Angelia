@@ -143,6 +143,10 @@ local requests = 0
 local has_window = false -- whether the relay can open that window
 local keys = {} -- what the player's keyboard types: key -> { plain, shifted }
 local typing -- while the keyboard is open: a function that gives up
+-- The player's whole keyboard: keys = { { code, plain, shifted, with AltGr }, ... }, and what its
+-- dead keys give: accents = { [accent] = { [letter] = the letter with it } }
+local layout = { keys = {}, accents = {} }
+local writing -- while a text is typed on the phone: { text, finish, back = close the app after it }
 local ui_seconds = 0 -- how long the kit still runs after its keyboard closed
 local icons = {} -- picture file -> its key, or false when the game refuses it
 local icon_tries = {} -- picture file -> how many times it was asked for
@@ -192,6 +196,7 @@ local CHOICES = {
     { key = "size", label = "Their size", { 1, "Medium" }, { 1.4, "Large" }, { 0.7, "Small" } },
     { key = "doing", label = "Show what agents do", { "app", "In the app" }, { "all", "Everywhere" }, { "off", "Off" } },
     { key = "quiet", label = "Quiet in missions", { true, "On" }, { false, "Off" } },
+    { key = "typing", label = "Type your texts", { "window", "In a window" }, { "phone", "On the phone" } },
 }
 local settings = {}
 local function chosen_value(choice) -- its place in the list
@@ -654,17 +659,24 @@ local function finish_open_reply(contact, message, text)
     answer(message, text)
 end
 
+local write_on_phone, run_writing -- further down
+
 -- Ask the player for a text: `finish` gets "" when they give up.
 -- A controller types on the screen. A keyboard types in the relay's window: here, its keys
--- would also reach the game and its overlays.
-local function write_text(key, name, finish)
-    if has_window and not vise.input.pad_is_down("A") then
+-- would also reach the overlays of the game. The player can still prefer the phone.
+local function write_text(key, spec, finish)
+    -- With Enter down too, it is a launcher that turns the keyboard into a controller.
+    local has_pad = vise.input.pad_is_down("A") and not vise.input.is_down("ENTER")
+    if not has_pad and settings.typing == "phone" and write_on_phone(spec.id, finish) then
+        return
+    end
+    if has_window and not has_pad then
         requests = requests + 1
         asking[key] = requests
         publish()
         return
     end
-    open_keyboard(name, finish, function()
+    open_keyboard(spec.name, finish, function()
         finish("")
     end)
 end
@@ -683,7 +695,7 @@ local function on_reply(contact, reply_id)
         answer(message, number)
         return
     end
-    write_text(message.id, contact.name, function(text)
+    write_text(message.id, contact.spec, function(text)
         finish_open_reply(contact, message, text)
     end)
 end
@@ -889,7 +901,7 @@ local function take_typed(key, text)
     end
 end
 
--- inbox = { number, keys, window, messages, agents, app_icon,
+-- inbox = { number, keys, typing = { keys, accents }, window, messages, agents, app_icon,
 --           typed = { [key] = { request, text } }, taken = { keys of answers the relay has } }
 -- Only our own conversations: the game's texts and those of other mods stay.
 local function start_over()
@@ -902,6 +914,7 @@ local function start_over()
     contacts, results, answers, asking, banners, talks = {}, {}, {}, {}, {}, {}
     vise.storage.set("talks", talks)
     app.agent, app.settings, app.placing, app.selected = nil, false, false, 1
+    writing = nil
 end
 
 local SHOWN_AT_ONCE = 3
@@ -923,6 +936,7 @@ local function read_inbox()
     end
     inbox_seen = inbox.number
     keys = inbox.keys
+    layout = inbox.typing or layout -- an inbox left by an older relay has none
     has_window = inbox.window
     agents = inbox.agents
     app.icon = inbox.app_icon
@@ -1005,7 +1019,7 @@ local function app_rows()
         end
     else
         table.insert(rows, { "Write a message...", function()
-            write_text(WRITE .. agent.contact.id, agent.contact.name, function(text)
+            write_text(WRITE .. agent.contact.id, agent.contact, function(text)
                 send_first(agent, text)
             end)
         end })
@@ -1132,6 +1146,11 @@ local function draw_on_glass(paint)
 end
 
 local function set_app(open)
+    local left = writing
+    writing = nil
+    if left ~= nil then
+        left.finish("") -- the phone was put away
+    end
     app.open, app.agent, app.settings, app.selected, app.wait = open, nil, false, 1, 0.25
     app.placing = false
     app.off_glass, app.leaving = 0, open and 0 or LEAVING_SECONDS
@@ -1153,6 +1172,104 @@ local function pressed(key, button)
         return true
     end
     return false
+end
+
+-- Type in the conversation itself. False when that agent has none to show.
+function write_on_phone(id, finish)
+    if #layout.keys == 0 or agent_of(id) == nil then
+        return false
+    end
+    local back = not app.open -- the reply was picked in the Messages app
+    if back then
+        set_app(true)
+    end
+    app.agent, app.selected, app.reading, app.above = id, 1, nil, nil
+    app.pad = false
+    writing = { text = "", finish = finish, back = back, erasing = 0 }
+    return true
+end
+
+do
+    local SHIFT, CONTROL, ALT, ALTGR, WINDOWS = 0x10, 0x11, 0xA4, 0xA5, 0x5B
+    local function char_of(key) -- a list when it is an accent, "" when that key types nothing
+        local held = vise.input.is_down
+        if held(ALT) or held(WINDOWS) then
+            return ""
+        elseif held(ALTGR) then
+            return key[4]
+        elseif held(CONTROL) then
+            return ""
+        end
+        return key[held(SHIFT) and 3 or 2]
+    end
+
+    local function add_char(char)
+        local accent = writing.accent
+        if type(char) == "table" and accent == nil then
+            writing.accent = char[1] -- waits for its letter
+            return
+        end
+        char = type(char) == "table" and char[1] or char
+        if accent ~= nil and char ~= "" then
+            writing.accent = nil
+            char = layout.accents[accent][char] or accent .. char
+        end
+        if #writing.text + #char <= OPEN_REPLY_MAX then
+            writing.text = writing.text .. char
+        end
+    end
+
+    local function erase()
+        if writing.accent ~= nil then
+            writing.accent = nil
+        else
+            writing.text = without_last_char(writing.text)
+        end
+    end
+
+    local function stop_writing(text)
+        local done = writing
+        writing, app.wait, app.typed = nil, 0.25, true
+        done.finish(text)
+        if done.back then
+            set_app(false)
+        end
+    end
+
+    local ENTER, BACKSPACE, ESCAPE = 0x0D, 0x08, 0x1B
+    function run_writing(dt)
+        if agent_of(app.agent) == nil then
+            stop_writing("") -- that session has closed
+            return
+        end
+        local before, down = writing.down, {}
+        writing.down = down
+        local function hit(code) -- once for each press. What was already down when it opened does not count
+            down[code] = vise.input.is_down(code)
+            return down[code] and before ~= nil and not before[code]
+        end
+        for _, key in ipairs(layout.keys) do
+            if hit(key[1]) then
+                add_char(char_of(key))
+            end
+        end
+        local text = string.match(writing.text, "^%s*(.-)%s*$")
+        local sends, erases = hit(ENTER), hit(BACKSPACE)
+        if hit(ESCAPE) or erases and writing.text == "" and writing.accent == nil then
+            stop_writing("")
+        elseif sends and text ~= "" then
+            stop_writing(text)
+        elseif erases then
+            writing.erasing = 0
+            erase()
+        elseif down[BACKSPACE] then -- held: goes on erasing
+            writing.erasing = writing.erasing + dt
+            while writing.erasing > 0.45 do
+                writing.erasing = writing.erasing - 0.04
+                erase()
+            end
+        end
+    end
 end
 
 -- The arrows move the pets on the screen, as long as they are held.
@@ -1227,6 +1344,15 @@ local function run_app(dt)
         return
     end
     block_game()
+    if writing ~= nil then
+        run_writing(dt)
+        return
+    end
+    if app.typed then -- the key that ended a text: some launchers repeat it as a button, a bit later
+        local input = vise.input
+        app.typed = input.is_down("ENTER") or input.is_down("BACKSPACE") or input.pad_is_down("A") or input.pad_is_down("B")
+        app.wait = 0.4
+    end
     app.wait = app.wait - dt
     if app.wait > 0 then -- the key that opened this screen is still down
         return
@@ -1831,9 +1957,69 @@ local function sprites_on_top(agent, stage)
     return works and pet and math.max(most, most - letters_in(status[1]) + 40) or most
 end
 
+-- The conversation, from its last text up, while it fits. The rest is a page away: returns how
+-- to get there.
+local function draw_last_texts(bubbles, x, top, w, bottom, left, u)
+    local y = bottom
+    for i = #bubbles, 1, -1 do
+        local bubble = bubbles[i]
+        local lines = lines_of(bubble.text, TEXT * u, w * 0.72, true)
+        if lines == nil then
+            break -- in the next frames
+        end
+        local fit = lines_that_fit(lines, y - top - 18 * u, left, u)
+        if fit < #lines then
+            if i < #bubbles then
+                app.above = { id = bubble.id, up = true } -- from its end
+                return "Up: older texts"
+            end
+            app.above = { id = bubble.id, line = 1 }
+            if fit >= 2 then -- its end, at least
+                lines = table.move(lines, #lines - fit + 1, #lines, 1, {})
+                lines[1] = "..."
+                y = y - (#lines * 18 + BUBBLE) * u
+                draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
+            end
+            return "Up: read it all"
+        end
+        y = y - (#lines * 18 + BUBBLE) * u
+        draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
+        y = y - BUBBLE_GAP * u
+        left = left - BUBBLE_SPRITES
+        for _, line in ipairs(lines) do
+            left = left - letters_in(line)
+        end
+    end
+    return nil
+end
+
+-- What is being typed, at the bottom of the conversation. The field grows up to a few lines, then
+-- shows the last ones.
+local function draw_writing(agent, bubbles, x, top, w, bottom, u)
+    local most = 4
+    draw_agent(agent, x, top, u, true)
+    local lines = lines_of(writing.text, TEXT * u, w - 28 * u)
+    local first = math.max(#lines - most + 1, 1)
+    local h = ((#lines - first + 1) * 18 + 14) * u
+    local y = bottom - 6 * u - h
+    draw_row(x, y, w, h, u, true)
+    for i = first, #lines do
+        put(lines[i], x + 12 * u, y + (7 + (i - first) * 18) * u, TEXT * u, WHITE)
+    end
+    if pets.clock % 1 < 0.55 then
+        local wide = UI.draw.measure(lines[#lines] .. string.match(writing.text, " *$"), TEXT * u)
+        UI.draw.rect(math.min(x + 13 * u + wide, x + w - 8 * u), y + h - 24 * u, 1.5 * u, 15 * u, ACCENT)
+    end
+    draw_last_texts(bubbles, x, top + 52 * u, w, y - 8 * u, sprites_left() - HINT_SPRITES, u)
+end
+
 local function draw_talk(agent, x, top, w, bottom, u)
     local contact = contacts[agent.contact.id]
     local bubbles = talk_of(contact)
+    if writing ~= nil then
+        draw_writing(agent, bubbles, x, top, w, bottom, u)
+        return
+    end
     if app.reading ~= nil then
         if draw_page(agent, bubbles, x, top, w, bottom, u) then
             return
@@ -1895,38 +2081,8 @@ local function draw_talk(agent, x, top, w, bottom, u)
         end
         y = y + h + 6 * u
     end
-    -- The conversation, from its last text up, while it fits. The rest is a page away.
     app.above = nil
-    local hint = nil
-    y = talk_bottom
-    for i = #bubbles, 1, -1 do
-        local bubble = bubbles[i]
-        local lines = lines_of(bubble.text, TEXT * u, w * 0.72, true)
-        if lines == nil then
-            break -- in the next frames
-        end
-        local fit = lines_that_fit(lines, y - talk_top - 18 * u, left, u)
-        if fit < #lines then
-            app.above, hint = { id = bubble.id, up = true }, "Up: older texts" -- from its end
-            if i == #bubbles then
-                app.above, hint = { id = bubble.id, line = 1 }, "Up: read it all"
-                if fit >= 2 then -- its end, at least
-                    lines = table.move(lines, #lines - fit + 1, #lines, 1, {})
-                    lines[1] = "..."
-                    y = y - (#lines * 18 + BUBBLE) * u
-                    draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
-                end
-            end
-            break
-        end
-        y = y - (#lines * 18 + BUBBLE) * u
-        draw_bubble(lines, bubble.mine, x, y, w, TEXT, 18, u)
-        y = y - BUBBLE_GAP * u
-        left = left - BUBBLE_SPRITES
-        for _, line in ipairs(lines) do
-            left = left - letters_in(line)
-        end
-    end
+    local hint = draw_last_texts(bubbles, x, talk_top, w, talk_bottom, left, u)
     if hint ~= nil then
         put(hint, x + w / 2, talk_top, 13 * u, GREY, { align = "center" })
     end
@@ -1944,7 +2100,8 @@ local function paint_app(x, y, w, h)
     else
         draw_talk(agent, left, y + 18 * u, inside, bottom, u)
     end
-    put(app.pad and "B: back" or "Backspace: back", x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
+    local hint = writing and "Enter: send, Esc: cancel" or app.pad and "B: back" or "Backspace: back"
+    put(hint, x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
 end
 
 -- The pets outside of the phone, side by side. The player is told of a question by the

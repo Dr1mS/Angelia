@@ -396,6 +396,9 @@ class FakeWindow:
 
 QUESTION = "The menu is done. How do I go on?\n1) The tests\n2) The docs\n3) Stop here"
 AZERTY = {"2": ["é", "2"], ",": [",", "?"], "'": ["", ""]}
+AZERTY_TYPING = {"keys": [[0x20, " ", " ", ""], [0x32, "é", "2", ["~"]], [0x41, "a", "A", ""], [0x45, "e", "E", "€"],
+                          [0xDD, ["^"], ["¨"], ""]],
+                 "accents": {"^": {"e": "ê", " ": "^"}, "¨": {"e": "ë"}, "~": {}}}
 
 
 def msg(i, body=QUESTION, sender="claude:code-dd"):
@@ -1176,6 +1179,86 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.assertTrue(self.windows[0].closed)
         self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+
+    def on_the_phone(self):
+        self.with_window()
+        self.r.game.typing = AZERTY_TYPING
+        self.lua.run('store.settings = { typing = "phone" }')
+        self.vise.restart()
+
+    def hit(self, *codes, held=()):
+        for code in codes:
+            self.lua.run("".join(f"down[{key}] = true " for key in (*held, code)) + "tick(0.02) down = {} tick(0.02)")
+
+    def test_types_in_the_conversation(self):
+        self.on_the_phone()
+        self.open_app()
+        # The Enter that opens it, which some launchers also give as the A of a controller.
+        self.lua.run('press("ENTER") tick(0.3) down = { [0x0D] = true, ENTER = true, ["pad A"] = true } '
+                     'just["pad A"] = true tick(0.02) just = {} tick(0.3) down = {} tick(0.02)')
+        self.assertIn("Enter: send, Esc: cancel", self.lua.value("screen_texts()"))
+        self.hit(0x45)
+        self.hit(0x32, 0x45, held=[0x10])  # Shift
+        self.hit(0x45, held=[0xA5, 0x11])  # AltGr, which also holds Control
+        self.hit(0xDD, 0x45, 0xDD, 0x20, 0xDD, 0x41, 0x20, 0x20)
+        self.hit(0x41, held=[0x11])
+        self.hit(0x41, held=[0xA4])
+        self.assertIn("e2E€ê^^a", self.lua.value("screen_texts()"))
+        self.hit(0x08, 0x08, 0x08, 0x32, 0x08, 0x32)
+        self.assertTrue(self.lua.value("home.open and store.state.app"))
+        # Some launchers repeat the Enter as a button, a bit later: it is not another choice.
+        self.lua.run('down = { [0x0D] = true, ENTER = true } tick(0.02) tick(0.3) down = {} tick(0.1) '
+                     'just["pad A"] = true tick(0.02) just = {} tick(0.02)')
+        self.assertIn("Backspace: back", self.lua.value("screen_texts()"))
+        self.assertTrue(self.lua.value("keyboard == nil"))
+        self.rounds()
+        self.assertEqual(self.d.sent[0][0], "claude:code-dd")
+        self.assertTrue(self.d.sent[0][1].endswith("e2E€ê^^é"))
+        self.assertEqual(self.windows, [])
+
+    def test_open_reply_typed_in_the_conversation(self):
+        self.on_the_phone()
+        self.d.incoming.put(msg("m1"))
+        self.rounds()
+        self.lua.run("pick(1, 4) tick(0.02)")  # in the Messages app: the conversation opens in ours
+        self.assertIn("The menu is done. How do I go on?", " ".join(self.lua.value("screen_texts()")))
+        self.hit(0x41, 0x1B)  # given up
+        self.assertFalse(self.lua.value("store.state.app"))
+        self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+        self.lua.run("pick(1, 4) tick(0.02)")
+        self.hit(0x41, 0x0D)
+        self.rounds()
+        self.assertTrue(self.d.sent[0][1].endswith(": a"))
+        self.assertEqual(self.windows, [])
+
+    def test_long_text_in_the_conversation(self):
+        self.on_the_phone()
+        self.d.incoming.put(msg("m1", "word " * 200))
+        self.open_app()
+        self.lua.run('press("ENTER") press("ENTER") press("ENTER") tick(0.02)')
+        self.hit(*[0x32, 0x20] * 90)
+        self.lua.run("screen_texts()")
+        self.assertLessEqual(self.lua.value("sprites"), 360)
+        self.assertEqual(self.lua.value("blocked > 0"), True)
+        self.lua.run("down[0x08] = true tick(0.02) for _ = 1, 600 do tick(0.02) end down = {} tick(0.02)")  # held
+        self.assertIn("Enter: send, Esc: cancel", self.lua.value("screen_texts()"))
+        self.hit(0x0D)  # nothing to send
+        self.lua.run("home.open = false tick(0.02)")  # the phone is put away
+        self.rounds()
+        self.assertFalse(self.lua.value("store.state.app"))
+        self.assertEqual(self.d.sent, [])
+
+    def test_writing_stops_with_its_agent(self):
+        self.on_the_phone()
+        self.open_app()
+        self.lua.run('press("ENTER") press("ENTER") tick(0.02)')
+        self.hit(0x41)
+        self.d.live.clear()
+        self.r.awake.clear()
+        self.r.listed = None
+        self.rounds()
+        self.assertIn("No agent is open.", self.lua.value("screen_texts()"))
+        self.assertEqual(self.d.sent, [])
 
     def test_controller_types_on_the_screen(self):
         self.with_window()

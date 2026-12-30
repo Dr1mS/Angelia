@@ -183,6 +183,29 @@ def to_lua(value):
     raise TypeError(type(value).__name__)
 
 
+SHIFT, CONTROL, ALT = 0x10, 0x11, 0x12
+
+
+def key_reader():
+    """A function that says what a key types on this PC, given its code and the ones held:
+    (1, character), (-1, accent) for a dead key, or (0, "")."""
+    user32 = ctypes.WinDLL("user32")
+    user32.GetKeyboardLayout.restype = ctypes.c_void_p
+    user32.ToUnicodeEx.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_char_p, ctypes.c_wchar_p,
+                                   ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    layout = user32.GetKeyboardLayout(0)
+
+    def read(code, held=(), flags=4):  # 4: leave the keyboard state of Windows alone
+        state = bytearray(256)
+        for key in held:
+            state[key] = 0x80
+        out = ctypes.create_unicode_buffer(8)
+        count = user32.ToUnicodeEx(code, 0, bytes(state), out, 8, flags, layout)
+        text = out.value[:1]
+        return (count, text) if count in (1, -1) and text.isprintable() else (0, "")
+    return read
+
+
 def keyboard_layout():
     """What the digit and punctuation keys type on this PC: {key: [plain, shifted]}.
 
@@ -193,22 +216,39 @@ def keyboard_layout():
         return {}
     codes = {str(d): 0x30 + d for d in range(10)}
     codes.update({",": 0xBC, "-": 0xBD, ".": 0xBE, "'": 0xDE})
-    user32 = ctypes.WinDLL("user32")
-    user32.GetKeyboardLayout.restype = ctypes.c_void_p
-    user32.ToUnicodeEx.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_char_p, ctypes.c_wchar_p,
-                                   ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
-    layout, keys = user32.GetKeyboardLayout(0), {}
-    for key, code in codes.items():
-        pair = []
-        for shift in (0, 0x80):
-            state = bytearray(256)
-            state[0x10] = shift
-            out = ctypes.create_unicode_buffer(8)
-            # 4: leave the keyboard state of Windows alone. 1: one character, not a dead key.
-            one = user32.ToUnicodeEx(code, 0, bytes(state), out, 8, 4, layout) == 1
-            pair.append(out.value if one and out.value.isprintable() else "")
-        keys[key] = pair
-    return keys
+    read = key_reader()
+    return {key: [text if count == 1 else "" for count, text in (read(code), read(code, [SHIFT]))]
+            for key, code in codes.items()}
+
+
+def typing_keys():
+    """The whole keyboard of this PC, to type on the phone itself.
+
+    "keys": [[code, plain, shifted, with AltGr], ...]. A dead key is a list with its accent.
+    "accents": {accent: {letter: the letter with it}}.
+    """
+    if os.name != "nt":
+        return {"keys": [], "accents": {}}
+    read = key_reader()
+    letters = [(code, held) for code in (0x20, *range(0x41, 0x5B)) for held in ((), (SHIFT,))]
+    keys, accents = [], {}
+    # Space, digits, letters, the numeric pad, and the keys that change with the layout.
+    for code in (0x20, *range(0x30, 0x3A), *range(0x41, 0x5B), *range(0x60, 0x70), *range(0xBA, 0xC1),
+                 *range(0xDB, 0xE0), 0xE2):
+        row = [code]
+        for held in ((), (SHIFT,), (CONTROL, ALT)):
+            count, text = read(code, held)
+            row.append([text] if count == -1 else text)
+            if count == -1 and text not in accents:
+                accents[text] = {}
+                for letter, with_shift in letters:
+                    read(code, held, 0)  # as if it was typed: Windows keeps the accent for the next key
+                    both = read(letter, with_shift, 0)
+                    if both[0] == 1:
+                        accents[text][read(letter, with_shift)[1]] = both[1]
+        if any(row[1:]):
+            keys.append(row)
+    return {"keys": keys, "accents": accents}
 
 
 # ---------------------------------------------------------------- the game
@@ -227,10 +267,11 @@ end)
 class Game:
     """VISE's `scripts` folder, as the relay sees it."""
 
-    def __init__(self, scripts, icons, keys=None, window=False):
+    def __init__(self, scripts, icons, keys=None, window=False, typing=None):
         self.inbox = os.path.join(scripts, "angelia_inbox.luau")
         self.saved = os.path.join(scripts, ".data", "angelia.json")
         self.icons, self.keys, self.window = icons, keys or {}, window
+        self.typing = typing or {"keys": [], "accents": {}}
         self.number = None
         self._stamp, self._state = None, {}
 
@@ -238,7 +279,7 @@ class Game:
         number = uuid.uuid4().hex[:12]
         # The game only loads .luau files: it never sees the temporary one.
         with open(self.inbox + ".tmp", "w", encoding="utf-8", newline="\n") as f:
-            f.write(INBOX % to_lua({"number": number, "keys": self.keys, "window": self.window,
+            f.write(INBOX % to_lua({"number": number, "keys": self.keys, "window": self.window, "typing": self.typing,
                                     "app_icon": self.icons["default"], **inbox}))
         os.replace(self.inbox + ".tmp", self.inbox)
         self.number = number
@@ -1026,7 +1067,8 @@ def main():
     scripts = os.path.join(find_game(args.folder, memory), "scripts")
     diaulos = Diaulos(find_diaulos(args.diaulos))
     icons = install_mod(os.path.join(here, "..", "game"), scripts)
-    relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows()), args.state, dict(args.name))
+    relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows(), typing_keys()), args.state,
+                  dict(args.name))
     if args.clear:
         relay.clear()
         print("conversations cleared", flush=True)
