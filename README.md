@@ -10,8 +10,8 @@ is doing with a small animated pet, and lets you write to them first.
 
 [Watch the whole demo](https://cdn.jsdelivr.net/gh/Dr1mS/Angelia@main/docs/demo.mp4) (52 seconds). Claude, Codex and Antigravity were really
 there; the work they talk about was made up for the video. It was filmed with a VISE 1.1.0
-patched on our side for the two Messages problems listed in [Limits](#limits). The mod does
-not need that patch: with the official VISE, you get those two limits.
+patched on our side for two problems of the Messages app. VISE has that fix since 1.2.1; with an
+older one you get the two problems listed in [Limits](#limits), and the rest works the same.
 
 | The answers in Messages | The Angelia app | A conversation in the app |
 | --- | --- | --- |
@@ -26,8 +26,8 @@ In ancient Greek, *angelia* (ἀγγελία) is the message, the news someone b
 and back.
 
 Status: the first round trip worked in the game on December 27, 2026, on a single PC
-(Windows 11, GTA 6 1.0.2.1). It now runs there with Tequila 1.0.0 in native mode and a VISE
-1.2.0 patched for the first two [Limits](#limits). It has not been tried anywhere else.
+(Windows 11, GTA 6 1.0.2.1). It now runs there with Tequila 1.0.0 in native mode and
+the official VISE 1.2.1. It has not been tried anywhere else.
 Texts, replies, the reply window, banners and the app drawn on the phone all work in the game,
 with Claude Code, Codex and Antigravity.
 
@@ -72,8 +72,8 @@ Steps:
    launcher. Show me the folder and let me confirm it, even if you find only one. If my
    launcher is Coroq or Kelvaroq, stop there: Angelia has not been tried with them.
 3. VISE: if that folder has plugins\vise-luau.asi, keep it as it is, without updating it.
-   If not, take VISE-Runner-Bundle-1.1.0-windows-x64.zip from
-   https://github.com/letilav0/VISE/releases/tag/v1.1.0, check it against SHA256SUMS.txt
+   If not, take VISE-Runner-Bundle-1.2.1-windows-x64.zip from
+   https://github.com/letilav0/VISE/releases/tag/v1.2.1, check it against SHA256SUMS.txt
    there, extract it to a new folder and run from it:
    .\Install-VISE.cmd /install "<the folder of step 2>" --no-trainer
    Then check that vise.ini says enable_luau_watch = true.
@@ -202,12 +202,10 @@ in the app, and what you write to it is kept for up to a day, then delivered whe
   message in Messages, 200 bytes for an open reply. A choice that is too long is cut on its
   button and written in full in the text. The app shows up to 8000 bytes of a message.
 - One question at a time per session. The next one waits for your reply.
-- Conversations sit at the bottom of the Messages list: VISE adds them after the game's own
-  ([VISE issue 554](https://github.com/letilav0/VISE/issues/554)).
-- In the Messages app, two conversations of agents do not open one after the other: open one
-  of the game's own in between, or take the phone out again. This comes from VISE (up to 1.2.0), not
-  from the mod. VISE 1.2.1 has the fix, not tried with Angelia yet. The Angelia app has no such
-  limit: go from one agent to the next there.
+- With VISE 1.2.0 or older, two problems of the Messages app, [fixed in
+  1.2.1](https://github.com/letilav0/VISE/pull/578): the conversations sit at the bottom of the
+  list, and two conversations of agents do not open one after the other. Open one of the game's
+  own in between, or take the phone out again. The Angelia app never had these limits.
 - The app takes the phone's screen while it is open. The game's own button hints stay in the
   corner. If no phone is found in the character's hand, the app shows as a panel on the left.
 - The app draws with the game's own sprites, one per letter, and the game shows 400 a frame
