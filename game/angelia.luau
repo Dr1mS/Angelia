@@ -143,10 +143,9 @@ local requests = 0
 local has_window = false -- whether the relay can open that window
 local keys = {} -- what the player's keyboard types: key -> { plain, shifted }
 local typing -- while the keyboard is open: a function that gives up
--- The player's whole keyboard: keys = { { code, plain, shifted, with AltGr }, ... }, and what its
--- dead keys give: accents = { [accent] = { [letter] = the letter with it } }
-local layout = { keys = {}, accents = {} }
-local writing -- while a text is typed on the phone: { text, finish, back = close the app after it }
+-- While a text is typed on the phone: { key = the one in `asking`, text, ready, sent, back = close
+-- the app after it }
+local writing
 local ui_seconds = 0 -- how long the kit still runs after its keyboard closed
 local icons = {} -- picture file -> its key, or false when the game refuses it
 local icon_tries = {} -- picture file -> how many times it was asked for
@@ -221,7 +220,8 @@ end
 
 local function publish()
     vise.storage.set("state", { inbox = inbox_seen, results = results, answers = answers, asking = asking, app = app.open,
-        cleared = cleared, player = player.busy and "busy" or "free", pets = settings.pets ~= "off" })
+        cleared = cleared, player = player.busy and "busy" or "free", pets = settings.pets ~= "off",
+        on_phone = writing and writing.key })
 end
 
 local function change_setting(choice)
@@ -659,18 +659,18 @@ local function finish_open_reply(contact, message, text)
     answer(message, text)
 end
 
-local write_on_phone, run_writing -- further down
+local write_on_phone -- further down
 
 -- Ask the player for a text: `finish` gets "" when they give up.
--- A controller types on the screen. A keyboard types in the relay's window: here, its keys
--- would also reach the overlays of the game. The player can still prefer the phone.
+-- A controller types on the screen. The relay takes the keyboard, or its keys would also reach the
+-- launcher and the other mods: the text shows in a window, or on the phone.
 local function write_text(key, spec, finish)
     -- With Enter down too, it is a launcher that turns the keyboard into a controller.
     local has_pad = vise.input.pad_is_down("A") and not vise.input.is_down("ENTER")
-    if not has_pad and settings.typing == "phone" and write_on_phone(spec.id, finish) then
-        return
-    end
     if has_window and not has_pad then
+        if settings.typing == "phone" then
+            write_on_phone(key, spec.id)
+        end
         requests = requests + 1
         asking[key] = requests
         publish()
@@ -901,7 +901,7 @@ local function take_typed(key, text)
     end
 end
 
--- inbox = { number, keys, typing = { keys, accents }, window, messages, agents, app_icon,
+-- inbox = { number, keys, window, messages, agents, app_icon,
 --           typed = { [key] = { request, text } }, taken = { keys of answers the relay has } }
 -- Only our own conversations: the game's texts and those of other mods stay.
 local function start_over()
@@ -936,7 +936,6 @@ local function read_inbox()
     end
     inbox_seen = inbox.number
     keys = inbox.keys
-    layout = inbox.typing or layout -- an inbox left by an older relay has none
     has_window = inbox.window
     agents = inbox.agents
     app.icon = inbox.app_icon
@@ -1149,7 +1148,7 @@ local function set_app(open)
     local left = writing
     writing = nil
     if left ~= nil then
-        left.finish("") -- the phone was put away
+        take_typed(left.key, "") -- the phone was put away
     end
     app.open, app.agent, app.settings, app.selected, app.wait = open, nil, false, 1, 0.25
     app.placing = false
@@ -1174,10 +1173,10 @@ local function pressed(key, button)
     return false
 end
 
--- Type in the conversation itself. False when that agent has none to show.
-function write_on_phone(id, finish)
-    if #layout.keys == 0 or agent_of(id) == nil then
-        return false
+-- Show in the conversation itself what the player types, if that agent has one.
+function write_on_phone(key, id)
+    if agent_of(id) == nil then
+        return
     end
     local back = not app.open -- the reply was picked in the Messages app
     if back then
@@ -1185,90 +1184,67 @@ function write_on_phone(id, finish)
     end
     app.agent, app.selected, app.reading, app.above = id, 1, nil, nil
     app.pad = false
-    writing = { text = "", finish = finish, back = back, erasing = 0 }
-    return true
+    writing = { key = key, text = "", back = back, clock = false, bytes = "", left = 0 }
 end
 
-do
-    local SHIFT, CONTROL, ALT, ALTGR, WINDOWS = 0x10, 0x11, 0xA4, 0xA5, 0x5B
-    local function char_of(key) -- a list when it is an accent, "" when that key types nothing
-        local held = vise.input.is_down
-        if held(ALT) or held(WINDOWS) then
-            return ""
-        elseif held(ALTGR) then
-            return key[4]
-        elseif held(CONTROL) then
-            return ""
-        end
-        return key[held(SHIFT) and 3 or 2]
+-- The relay keeps the keys from the game, and shows each byte typed as presses of keys that no
+-- keyboard has: files take half a second to get here. See phone_keys.py.
+local SIGNAL = { present = 0xE8, clock = 0x9F, first = 0x97 }
+local READY, ERASE, SEND, CANCEL, ESCAPE = 0x02, 0x08, 0x0D, 0x1B, 0x1B
+local function read_byte()
+    local held = vise.input.is_down
+    if not held(SIGNAL.present) then
+        return nil
     end
-
-    local function add_char(char)
-        local accent = writing.accent
-        if type(char) == "table" and accent == nil then
-            writing.accent = char[1] -- waits for its letter
-            return
-        end
-        char = type(char) == "table" and char[1] or char
-        if accent ~= nil and char ~= "" then
-            writing.accent = nil
-            char = layout.accents[accent][char] or accent .. char
-        end
-        if #writing.text + #char <= OPEN_REPLY_MAX then
-            writing.text = writing.text .. char
+    local clock = held(SIGNAL.clock)
+    if clock == writing.clock then
+        return nil
+    end
+    writing.clock = clock
+    local byte = 0
+    for bit = 0, 7 do
+        if held(SIGNAL.first + bit) then
+            byte = byte + 2 ^ bit
         end
     end
+    return byte
+end
 
-    local function erase()
-        if writing.accent ~= nil then
-            writing.accent = nil
-        else
-            writing.text = without_last_char(writing.text)
-        end
+local function add_byte(byte)
+    if byte >= 0xC0 then -- the first byte of a letter says how many there are
+        writing.bytes, writing.left = "", byte >= 0xF0 and 4 or byte >= 0xE0 and 3 or 2
+    elseif byte < 0x80 then
+        writing.bytes, writing.left = "", 1
+    elseif writing.left == 0 then
+        return -- its first byte was missed
     end
+    writing.bytes, writing.left = writing.bytes .. string.char(byte), writing.left - 1
+    if writing.left == 0 then
+        writing.text = writing.text .. writing.bytes
+    end
+end
 
-    local function stop_writing(text)
-        local done = writing
+local function run_writing()
+    if asking[writing.key] == nil then -- sent, or given up
+        local back = writing.back
         writing, app.wait, app.typed = nil, 0.25, true
-        done.finish(text)
-        if done.back then
+        if back then
             set_app(false)
         end
+        return
     end
-
-    local ENTER, BACKSPACE, ESCAPE = 0x0D, 0x08, 0x1B
-    function run_writing(dt)
-        if agent_of(app.agent) == nil then
-            stop_writing("") -- that session has closed
-            return
-        end
-        local before, down = writing.down, {}
-        writing.down = down
-        local function hit(code) -- once for each press. What was already down when it opened does not count
-            down[code] = vise.input.is_down(code)
-            return down[code] and before ~= nil and not before[code]
-        end
-        for _, key in ipairs(layout.keys) do
-            if hit(key[1]) then
-                add_char(char_of(key))
-            end
-        end
-        local text = string.match(writing.text, "^%s*(.-)%s*$")
-        local sends, erases = hit(ENTER), hit(BACKSPACE)
-        if hit(ESCAPE) or erases and writing.text == "" and writing.accent == nil then
-            stop_writing("")
-        elseif sends and text ~= "" then
-            stop_writing(text)
-        elseif erases then
-            writing.erasing = 0
-            erase()
-        elseif down[BACKSPACE] then -- held: goes on erasing
-            writing.erasing = writing.erasing + dt
-            while writing.erasing > 0.45 do
-                writing.erasing = writing.erasing - 0.04
-                erase()
-            end
-        end
+    local byte = read_byte()
+    if byte == CANCEL or agent_of(app.agent) == nil or not writing.ready and vise.input.is_down(ESCAPE) then
+        take_typed(writing.key, "")
+        publish()
+    elseif byte == READY then
+        writing.ready = true
+    elseif byte == ERASE then
+        writing.text = without_last_char(writing.text)
+    elseif byte == SEND then
+        writing.sent = true -- what is sent is what the relay has: this is only what shows
+    elseif byte ~= nil and byte >= 0x20 then
+        add_byte(byte)
     end
 end
 
@@ -1339,13 +1315,13 @@ local function run_app(dt)
         return
     end
     local press = take_presses()
-    if typing ~= nil or ui_seconds > 0 or next(asking) ~= nil then
+    if writing == nil and (typing ~= nil or ui_seconds > 0 or next(asking) ~= nil) then
         app.wait = 0.25 -- the keys belong to the text being written
         return
     end
     block_game()
     if writing ~= nil then
-        run_writing(dt)
+        run_writing()
         return
     end
     if app.typed then -- the key that ended a text: some launchers repeat it as a button, a bit later
@@ -2100,7 +2076,10 @@ local function paint_app(x, y, w, h)
     else
         draw_talk(agent, left, y + 18 * u, inside, bottom, u)
     end
-    local hint = writing and "Enter: send, Esc: cancel" or app.pad and "B: back" or "Backspace: back"
+    local hint = app.pad and "B: back" or "Backspace: back"
+    if writing ~= nil then
+        hint = writing.sent and "Sending..." or writing.ready and "Enter: send, Esc: cancel" or "One moment..."
+    end
     put(hint, x + w / 2, y + h - 24 * u, 12 * u, GREY, { align = "center" })
 end
 

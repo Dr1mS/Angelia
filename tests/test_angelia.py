@@ -20,6 +20,7 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "relay"))
+import phone_keys  # noqa: E402
 import relay  # noqa: E402
 
 LUA = os.environ.get("LUA54", r"C:\Program Files\Wireshark\lua54.dll")
@@ -367,6 +368,58 @@ class FakeVise:
         os.replace(path + ".tmp", path)
 
 
+class PhoneKeysTest(unittest.TestCase):
+    def writer(self, most=200):
+        # A French keyboard: 2 is "é", and ^ waits for its letter.
+        def translate(code, scan, held, caps):
+            if code == 0xDD:
+                self.accent = True
+                return ""
+            if code == 0x45 and self.accent:
+                self.accent = False
+                return "ê"
+            if code == 0x45 and 0xA5 in held:
+                return "€"
+            char = {0x32: "é", 0x09: "\t"}.get(code, chr(code).lower())
+            return char.upper() if caps or 0xA0 in held else char
+        self.accent = False
+        return phone_keys.Writer(translate, most)
+
+    def test_what_the_keys_type(self):
+        writer = self.writer()
+
+        def tap(*codes, held=()):
+            for code in held:
+                writer.key(code, 0, True)
+            shown = b"".join(writer.key(code, 0, True) + writer.key(code, 0, False) for code in codes)
+            for code in held:
+                writer.key(code, 0, False)
+            return shown.decode("utf-8")
+        self.assertEqual(tap(0x0D), "")  # nothing to send
+        self.assertEqual(tap(0x56, 0x32, 0xDD, 0x45, 0x09), "véê")
+        self.assertEqual(tap(0x41, held=[0xA0]) + tap(0x45, held=[0xA2, 0xA5]) + tap(0x14, 0x42, 0x14, 0x42), "A€Bb")
+        self.assertEqual(writer.text, "véêA€Bb")
+        self.assertEqual(tap(0x08, 0x08, 0x0D), "\b\b\r")
+        self.assertEqual(writer.text, "véêA€")
+        self.assertEqual(tap(0x1B), "\x1b")
+        self.assertEqual(self.writer().key(0x08, 0, True), b"\x1b")  # nothing to erase: given up
+        writer = self.writer(3)
+        self.assertEqual(tap(0x32, 0x32, 0x41, 0x41), "éa")  # full
+        self.assertEqual(writer.text, "éa")
+
+    def test_which_keys_are_taken(self):
+        taken = phone_keys.Taken({0x0D})
+        self.assertFalse(taken(0x0D, True, True))  # the Enter that opened it repeats, then goes up
+        self.assertFalse(taken(0x0D, False, True))
+        self.assertTrue(taken(0x0D, True, True) and taken(0x0D, True, True) and taken(0x0D, False, True))
+        self.assertFalse(taken(0x79, True, True))  # F10
+        self.assertFalse(taken(0xA4, True, True) or taken(0x09, True, True))  # Alt+Tab
+        self.assertFalse(taken(0x56, True, False))  # another window
+        self.assertFalse(taken(0x56, False, True) or taken(0x09, False, True) or taken(0xA4, False, True))
+        self.assertTrue(taken(0x56, True, True))
+        self.assertTrue(taken(0x56, False, False))  # its release too, wherever it happens
+
+
 class FakeDiaulos:
     def __init__(self):
         self.incoming, self.sent, self.closed = relay.queue.Queue(), [], False
@@ -396,9 +449,6 @@ class FakeWindow:
 
 QUESTION = "The menu is done. How do I go on?\n1) The tests\n2) The docs\n3) Stop here"
 AZERTY = {"2": ["é", "2"], ",": [",", "?"], "'": ["", ""]}
-AZERTY_TYPING = {"keys": [[0x20, " ", " ", ""], [0x32, "é", "2", ["~"]], [0x41, "a", "A", ""], [0x45, "e", "E", "€"],
-                          [0xDD, ["^"], ["¨"], ""]],
-                 "accents": {"^": {"e": "ê", " ": "^"}, "¨": {"e": "ë"}, "~": {}}}
 
 
 def msg(i, body=QUESTION, sender="claude:code-dd"):
@@ -1192,39 +1242,50 @@ class RoundTrip(unittest.TestCase):
 
     def on_the_phone(self):
         self.with_window()
-        self.r.game.typing = AZERTY_TYPING
         self.lua.run('store.settings = { typing = "phone" }')
         self.vise.restart()
+        self.clock = False
 
-    def hit(self, *codes, held=()):
-        for code in codes:
-            self.lua.run("".join(f"down[{key}] = true " for key in (*held, code)) + "tick(0.02) down = {} tick(0.02)")
+    def show(self, typed):
+        """What phone_keys.py does: press the keys of its signal, a few frames for each byte."""
+        for byte in typed.encode("utf-8"):
+            self.clock = not self.clock
+            keys = [(phone_keys.PRESENT, True), *phone_keys.signal(byte, self.clock)]
+            self.lua.run(" ".join(f"down[{key}] = {relay.to_lua(down)}" for key, down in keys) + " tick(0.02) tick(0.02)")
+
+    def ends(self, text):
+        """The program stops, and the relay gives its text to the game."""
+        self.lua.run("down = {} tick(0.02)")
+        self.windows[-1].reply = text
+        self.rounds()
+        self.clock = False
 
     def test_types_in_the_conversation(self):
         self.on_the_phone()
         self.open_app()
         # The Enter that opens it, which some launchers also give as the A of a controller.
-        self.lua.run('press("ENTER") tick(0.3) down = { [0x0D] = true, ENTER = true, ["pad A"] = true } '
+        self.lua.run('press("ENTER") tick(0.3) down = { ENTER = true, ["pad A"] = true } '
                      'just["pad A"] = true tick(0.02) just = {} tick(0.3) down = {} tick(0.02)')
-        self.assertIn("Enter: send, Esc: cancel", self.lua.value("screen_texts()"))
-        self.hit(0x45)
-        self.hit(0x32, 0x45, held=[0x10])  # Shift
-        self.hit(0x45, held=[0xA5, 0x11])  # AltGr, which also holds Control
-        self.hit(0xDD, 0x45, 0xDD, 0x20, 0xDD, 0x41, 0x20, 0x20)
-        self.hit(0x41, held=[0x11])
-        self.hit(0x41, held=[0xA4])
-        self.assertIn("e2E€ê^^a", self.lua.value("screen_texts()"))
-        self.hit(0x08, 0x08, 0x08, 0x32, 0x08, 0x32)
-        self.assertTrue(self.lua.value("home.open and store.state.app"))
-        # Some launchers repeat the Enter as a button, a bit later: it is not another choice.
-        self.lua.run('down = { [0x0D] = true, ENTER = true } tick(0.02) tick(0.3) down = {} tick(0.1) '
-                     'just["pad A"] = true tick(0.02) just = {} tick(0.02)')
-        self.assertIn("Backspace: back", self.lua.value("screen_texts()"))
-        self.assertTrue(self.lua.value("keyboard == nil"))
+        self.assertIn("One moment...", self.lua.value("screen_texts()"))
         self.rounds()
+        self.assertTrue(self.windows[0].ask["phone"])
+        self.show("\x02")
+        self.assertIn("Enter: send, Esc: cancel", self.lua.value("screen_texts()"))
+        self.show("v^ê €@\N{GRINNING FACE}")
+        self.assertIn("v^ê €@\N{GRINNING FACE}", self.lua.value("screen_texts()"))
+        self.show("\b\b\b\bé")
+        self.assertIn("v^êé", self.lua.value("screen_texts()"))
+        self.assertTrue(self.lua.value("home.open and store.state.app"))
+        self.show("\r")
+        self.assertIn("Sending...", self.lua.value("screen_texts()"))
+        self.assertEqual(self.d.sent, [])
+        self.ends("v^êé")
+        # Some launchers repeat the Enter as a button, a bit later: it is not another choice.
+        self.lua.run('just["pad A"] = true tick(0.02) just = {} tick(0.02)')
+        self.assertTrue(self.lua.value("keyboard == nil"))
         self.assertEqual(self.d.sent[0][0], "claude:code-dd")
-        self.assertTrue(self.d.sent[0][1].endswith("e2E€ê^^é"))
-        self.assertEqual(self.windows, [])
+        self.assertTrue(self.d.sent[0][1].endswith("v^êé"))
+        self.assertEqual(len(self.windows), 1)
 
     def test_open_reply_typed_in_the_conversation(self):
         self.on_the_phone()
@@ -1232,42 +1293,57 @@ class RoundTrip(unittest.TestCase):
         self.rounds()
         self.lua.run("pick(1, 4) tick(0.02)")  # in the Messages app: the conversation opens in ours
         self.assertIn("The menu is done. How do I go on?", " ".join(self.lua.value("screen_texts()")))
-        self.hit(0x41, 0x1B)  # given up
+        self.rounds()
+        self.show("\x02a\x1b")  # given up
+        self.lua.run("tick(0.02)")
         self.assertFalse(self.lua.value("store.state.app"))
         self.assertEqual(self.lua.value("#phone.contacts[1].replies"), 4)
+        self.ends("")
+        self.assertTrue(self.windows[0].closed)
+        self.assertEqual(self.d.sent, [])
         self.lua.run("pick(1, 4) tick(0.02)")
-        self.hit(0x41, 0x0D)
         self.rounds()
+        self.show("\x02a\r")
+        self.ends("a")
         self.assertTrue(self.d.sent[0][1].endswith(": a"))
-        self.assertEqual(self.windows, [])
+        self.assertFalse(self.lua.value("store.state.app"))
 
     def test_long_text_in_the_conversation(self):
         self.on_the_phone()
         self.d.incoming.put(msg("m1", "word " * 200))
         self.open_app()
         self.lua.run('press("ENTER") press("ENTER") press("ENTER") tick(0.02)')
-        self.hit(*[0x32, 0x20] * 90)
+        self.rounds()
+        self.show("\x02" + "é " * 90)
         self.lua.run("screen_texts()")
         self.assertLessEqual(self.lua.value("sprites"), 360)
         self.assertEqual(self.lua.value("blocked > 0"), True)
-        self.lua.run("down[0x08] = true tick(0.02) for _ = 1, 600 do tick(0.02) end down = {} tick(0.02)")  # held
-        self.assertIn("Enter: send, Esc: cancel", self.lua.value("screen_texts()"))
-        self.hit(0x0D)  # nothing to send
         self.lua.run("home.open = false tick(0.02)")  # the phone is put away
         self.rounds()
+        self.assertTrue(self.windows[0].closed)
         self.assertFalse(self.lua.value("store.state.app"))
+        self.assertEqual(self.d.sent, [])
+
+    def test_escape_before_the_keyboard_is_taken(self):
+        self.on_the_phone()
+        self.open_app()
+        self.lua.run('press("ENTER") press("ENTER") tick(0.02) down[0x1B] = true tick(0.02) down = {} tick(0.02)')
+        self.assertIn("Backspace: back", self.lua.value("screen_texts()"))
+        self.rounds()
         self.assertEqual(self.d.sent, [])
 
     def test_writing_stops_with_its_agent(self):
         self.on_the_phone()
         self.open_app()
         self.lua.run('press("ENTER") press("ENTER") tick(0.02)')
-        self.hit(0x41)
+        self.rounds()
+        self.show("\x02a")
         self.d.live.clear()
         self.r.seen.clear()
         self.r.listed = None
         self.rounds()
         self.assertIn("No agent is open.", self.lua.value("screen_texts()"))
+        self.assertTrue(self.windows[0].closed)
         self.assertEqual(self.d.sent, [])
 
     def test_controller_types_on_the_screen(self):

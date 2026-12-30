@@ -183,7 +183,7 @@ def to_lua(value):
     raise TypeError(type(value).__name__)
 
 
-SHIFT, CONTROL, ALT = 0x10, 0x11, 0x12
+SHIFT = 0x10
 
 
 def key_reader():
@@ -221,36 +221,6 @@ def keyboard_layout():
             for key, code in codes.items()}
 
 
-def typing_keys():
-    """The whole keyboard of this PC, to type on the phone itself.
-
-    "keys": [[code, plain, shifted, with AltGr], ...]. A dead key is a list with its accent.
-    "accents": {accent: {letter: the letter with it}}.
-    """
-    if os.name != "nt":
-        return {"keys": [], "accents": {}}
-    read = key_reader()
-    letters = [(code, held) for code in (0x20, *range(0x41, 0x5B)) for held in ((), (SHIFT,))]
-    keys, accents = [], {}
-    # Space, digits, letters, the numeric pad, and the keys that change with the layout.
-    for code in (0x20, *range(0x30, 0x3A), *range(0x41, 0x5B), *range(0x60, 0x70), *range(0xBA, 0xC1),
-                 *range(0xDB, 0xE0), 0xE2):
-        row = [code]
-        for held in ((), (SHIFT,), (CONTROL, ALT)):
-            count, text = read(code, held)
-            row.append([text] if count == -1 else text)
-            if count == -1 and text not in accents:
-                accents[text] = {}
-                for letter, with_shift in letters:
-                    read(code, held, 0)  # as if it was typed: Windows keeps the accent for the next key
-                    both = read(letter, with_shift, 0)
-                    if both[0] == 1:
-                        accents[text][read(letter, with_shift)[1]] = both[1]
-        if any(row[1:]):
-            keys.append(row)
-    return {"keys": keys, "accents": accents}
-
-
 # ---------------------------------------------------------------- the game
 
 INBOX = """-- Written by the Angelia relay. Do not edit: this file gets replaced.
@@ -267,11 +237,10 @@ end)
 class Game:
     """VISE's `scripts` folder, as the relay sees it."""
 
-    def __init__(self, scripts, icons, keys=None, window=False, typing=None):
+    def __init__(self, scripts, icons, keys=None, window=False):
         self.inbox = os.path.join(scripts, "angelia_inbox.luau")
         self.saved = os.path.join(scripts, ".data", "angelia.json")
         self.icons, self.keys, self.window = icons, keys or {}, window
-        self.typing = typing or {"keys": [], "accents": {}}
         self.number = None
         self._stamp, self._state = None, {}
 
@@ -279,7 +248,7 @@ class Game:
         number = uuid.uuid4().hex[:12]
         # The game only loads .luau files: it never sees the temporary one.
         with open(self.inbox + ".tmp", "w", encoding="utf-8", newline="\n") as f:
-            f.write(INBOX % to_lua({"number": number, "keys": self.keys, "window": self.window, "typing": self.typing,
+            f.write(INBOX % to_lua({"number": number, "keys": self.keys, "window": self.window,
                                     "app_icon": self.icons["default"], **inbox}))
         os.replace(self.inbox + ".tmp", self.inbox)
         self.number = number
@@ -326,6 +295,29 @@ class ReplyWindow:
     def close(self):
         if self.program.poll() is None:
             self.program.terminate()
+
+
+class PhoneKeys(ReplyWindow):
+    """phone_keys.py, in a program of its own: the text shows on the phone."""
+
+    def __init__(self, ask):
+        self.program = subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_keys.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.program.stdin.write(json.dumps(ask).encode("utf-8") + b"\n")
+        self.program.stdin.flush()
+
+    def close(self):
+        """Let it end by itself: it still has keys to release."""
+        self.program.stdin.close()
+        try:
+            self.program.wait(2)
+        except subprocess.TimeoutExpired:
+            self.program.terminate()
+
+
+def open_reply(ask):
+    return PhoneKeys({"max": ask["max"]}) if ask["phone"] else ReplyWindow(ask)
 
 
 def can_open_windows():
@@ -680,7 +672,7 @@ class Relay:
     def __init__(self, diaulos, game, path, names=None):
         self.diaulos, self.game, self.path = diaulos, game, path
         self.chosen, self.senders = names or {}, {}
-        self.open_window = ReplyWindow
+        self.open_window = open_reply
         self.window = None  # (message id, request, its window)
         self.typed = {}  # message id, or "to:<contact id>" -> {request, text}, until the game has it
         self.sessions = {}  # what Diaulos listed last
@@ -825,7 +817,8 @@ class Relay:
                 name, address, question = about
                 icon = os.path.join(os.path.dirname(self.game.inbox), self.game.icon(address))
                 self.window = number, int(request), self.open_window({
-                    "name": name, "question": question, "icon": icon, "max": OPEN_REPLY_MAX})
+                    "name": name, "question": question, "icon": icon, "max": OPEN_REPLY_MAX,
+                    "phone": self.game.read().get("on_phone") == number})
                 return
 
     def about(self, key):
@@ -1090,8 +1083,7 @@ def main():
     scripts = os.path.join(find_game(args.folder, memory), "scripts")
     diaulos = Diaulos(find_diaulos(args.diaulos))
     icons = install_mod(os.path.join(here, "..", "game"), scripts)
-    relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows(), typing_keys()), args.state,
-                  dict(args.name))
+    relay = Relay(diaulos, Game(scripts, icons, keyboard_layout(), can_open_windows()), args.state, dict(args.name))
     if args.clear:
         relay.clear()
         print("conversations cleared", flush=True)
