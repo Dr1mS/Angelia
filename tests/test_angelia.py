@@ -433,7 +433,7 @@ class FakeDiaulos:
         if self.closed:
             return False
         self.sent.append((to, body))
-        return True
+        return f"id{len(self.sent)}"
 
 
 class FakeWindow:
@@ -762,6 +762,22 @@ class Journals(unittest.TestCase):
         self.journal(".claude", "projects", "C--demo", "s1.jsonl", lines=[{"type": "user"}])
         self.assertTrue(relay.has_journal("s1"))
 
+    def test_was_read(self):
+        os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
+        self.journal(".claude", "sessions", "1.json", lines=[{"name": "My session", "sessionId": "s1"}])
+        path = (".claude", "projects", "C--demo", "s1.jsonl")
+        self.assertFalse(relay.was_read("claude:My_session", "abc123"))
+        waits = '{"type":"queue-operation","content":"abc123"}'
+        os.makedirs(os.path.join(self.home, *path[:-1]))
+        with open(os.path.join(self.home, *path), "w", encoding="utf-8") as f:
+            f.write(waits + "\n")
+        self.assertFalse(relay.was_read("claude:My_session", "abc123"))  # it still waits
+        with open(os.path.join(self.home, *path), "a", encoding="utf-8") as f:
+            f.write('{"type":"user","message":"abc123"}\n')
+        self.assertTrue(relay.was_read("claude:My_session", "abc123"))
+        self.assertFalse(relay.was_read("claude:other", "abc123"))
+        self.assertFalse(relay.was_read("remote:pc/claude:My_session", "abc123"))
+
     def test_what_codex_and_antigravity_do(self):
         def codex(name, given):
             self.journal(".codex", "sessions", "2026", "12", "27", "rollout-x-330632d37698.jsonl", lines=[
@@ -781,7 +797,7 @@ class RoundTrip(unittest.TestCase):
         self.folder = folder.name
         self.vise = FakeVise(self.folder)
         self.lua = self.vise.lua
-        self.doing, self.archived = {}, set()
+        self.doing, self.archived, self.read = {}, set(), set()
         self.numbers, self.unused = {"code_dd": "s1", "other_one": "s2"}, set()
         self.addCleanup(setattr, relay, "FOLLOW_SECONDS", relay.FOLLOW_SECONDS)
         relay.FOLLOW_SECONDS = 0
@@ -793,6 +809,7 @@ class RoundTrip(unittest.TestCase):
         r.background, r.status = (lambda work: work()), lambda: {"code_dd": "busy"}
         r.doing, r.archived = lambda busy: self.doing, lambda: self.archived
         r.numbers, r.has_journal = lambda: self.numbers, lambda number: number not in self.unused
+        r.was_read = lambda address, number: number in self.read
         return r
 
     def rounds(self, n=3):
@@ -1059,6 +1076,7 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("m1", body)
         self.assertTrue(body.endswith("2) The docs"))
         self.assertEqual(self.r.state, {"messages": [], "replies": [], "held": [], "taken": [],
+                                        "receipts": {"claude:code-dd": {"key": "m1", "id": "id1", "mark": "Delivered"}},
                                         "writers": ["claude:code-dd"], "cleared": 0})
 
     def test_open_reply(self):
@@ -2067,6 +2085,32 @@ class RoundTrip(unittest.TestCase):
         self.r.listed = None
         self.rounds()
         self.assertEqual({a["address"]: a["status"] for a in self.r.agents}["claude:other_one"], "asleep")
+
+    def test_delivered_then_read(self):
+        def shown():
+            texts = self.lua.value("screen_texts()")
+            return [mark for mark in ("Delivered", "Read") if mark in texts]
+        self.with_window()
+        self.open_app()
+        self.lua.run('press("ENTER") press("ENTER") tick(0.02)')
+        self.rounds()
+        self.assertEqual(shown(), [])
+        self.windows[0].reply = "hello"
+        self.rounds(6)
+        self.assertEqual(shown(), ["Delivered"])
+        self.read.add("id1")
+        self.rounds()
+        self.assertEqual(shown(), ["Read"])
+        self.r = self.relay()  # it is kept
+        self.rounds()
+        self.assertEqual(shown(), ["Read"])
+        self.d.incoming.put(msg("m1"))  # the answer says it all
+        self.rounds()
+        self.assertEqual(shown(), [])
+        self.lua.run('press("ENTER") tick(0.02)')
+        self.rounds(6)
+        self.assertEqual(len(self.d.sent), 2)
+        self.assertEqual(shown(), ["Delivered"])
 
     def test_names_a_session_no_longer_has(self):
         """What VS Code does: a session is "project-df" until its first message names it, and

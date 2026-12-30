@@ -353,12 +353,14 @@ class Diaulos:
         return self.watcher is not None and self.watcher.poll() is None
 
     def send(self, to, body):
-        """True when Diaulos took the message."""
+        """The id Diaulos gave the message, or "" when it did not take it."""
         done = subprocess.run([sys.executable, self.bridge, "send", to, "-", "--from", ADDRESS],
                               input=body, encoding="utf-8", capture_output=True, timeout=60)
         if done.returncode:
             print(f"reply to {to} not delivered: {done.stderr.strip()}", flush=True)
-        return done.returncode == 0
+            return ""
+        given = re.search(r"\bsent ([0-9a-f]{8,})\b", done.stdout)
+        return given[1] if given else "unknown"
 
     def sessions(self, writers=()):
         """{address: (project folder, how it wakes)} of the sessions Diaulos can reach.
@@ -582,6 +584,23 @@ def agents_status():
     return {**claude_status(), **journals_status()}
 
 
+def was_read(address, number):
+    """Whether an agent of this PC has read the message with that id: it is in its journal then.
+    Claude Code also writes there what still waits for the end of a step."""
+    kind, _, name = address.partition(":")
+    if kind == "claude":
+        session = glob.escape(str(claude_sessions().get(plain_name(name), {}).get("sessionId")))
+        paths = glob.glob(os.path.join(claude_folder(), "projects", "*", session + ".jsonl"))
+    else:
+        paths = [path for key, path in journals().items() if key == address]
+    for path in paths:
+        with open(path, "rb") as f:
+            f.seek(max(os.path.getsize(path) - 4_000_000, 0))
+            if any(number.encode() in line and b'"type":"queue-operation"' not in line for line in f):
+                return True
+    return False
+
+
 def describe(tool, args):
     """A tool as it shows above a pet: "Edit · relay.py", "Bash · Run the tests".
 
@@ -683,14 +702,16 @@ class Relay:
         self.archived = ArchivedSessions()
         self.followed = None  # when the work of the agents was last looked at
         self.told = set()  # the agents that know the player is busy
-        self.numbers, self.has_journal = claude_numbers, has_journal
+        self.numbers, self.has_journal, self.was_read = claude_numbers, has_journal, was_read
         self.seen = {}  # {address: (session id, project folder)} of the Claude sessions since the relay started
         self.retried = None  # when the held answers were last tried
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
         # "held": the answers kept for a Claude session that sleeps, with "since".
+        # "receipts": {address: {"key", "id", "mark"}} of the last text sent to each agent.
         # "cleared": how many times the player started over, so that the game does too.
-        self.state = {"messages": [], "replies": [], "held": [], "taken": [], "writers": [], "cleared": 0}
+        self.state = {"messages": [], "replies": [], "held": [], "taken": [], "writers": [], "receipts": {},
+                      "cleared": 0}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.state.update(json.load(f))
@@ -698,7 +719,7 @@ class Relay:
 
     def clear(self):
         """Start over: no conversation left, here or in the game, and nothing waiting."""
-        self.state = {"messages": [], "replies": [], "held": [], "taken": [], "writers": [],
+        self.state = {"messages": [], "replies": [], "held": [], "taken": [], "writers": [], "receipts": {},
                       "cleared": self.state["cleared"] + 1}
         self.save()
 
@@ -719,7 +740,7 @@ class Relay:
             self.senders = {**known, **{a: folders.get(a, "") for a in waiting}}
         names = contact_names(self.senders, self.chosen)
         return {"messages": [for_game(m, names[m["from"]], self.game.icon(m["from"]))[0] for m in messages],
-                "agents": [{k: agent[k] for k in ("contact", "status", "doing")} for agent in self.agents],
+                "agents": [{k: agent[k] for k in ("contact", "status", "doing", "receipt")} for agent in self.agents],
                 "typed": self.typed, "taken": self.state["taken"], "cleared": self.state["cleared"]}
 
     def look(self):
@@ -748,13 +769,14 @@ class Relay:
         names = contact_names({a: folder for a, (folder, _) in reached.items()}, self.chosen)
         status = self.status() if reached else {}
         doing = self.doing([key for key, how in status.items() if how == "busy"]) if follows else {}
+        self.look_for_reads()
         agents = []
         for address, (_, how) in reached.items():
             kind, _, session = address.partition(":")
             key = plain_name(session) if kind == "claude" else address
             known = status.get(key)
             agents.append({"address": address, "status": known or ("asleep" if "no process" in how else "idle"),
-                           "doing": doing.get(key) or "",
+                           "doing": doing.get(key) or "", "receipt": self.receipt(address),
                            "contact": {"id": contact_id(address), "name": names[address], "subtitle": "Angelia",
                                        "icon": self.game.icon(address)}})
         # Each change makes VISE load the inbox again: follow the work of the agents only
@@ -762,6 +784,28 @@ class Relay:
         if agents != self.agents and (follows or self.who(agents) != self.who(self.agents)):
             self.agents = agents
             self.changed = True
+
+    def look_for_reads(self):
+        for address, receipt in self.state["receipts"].items():
+            if receipt["mark"] == "Delivered":
+                try:
+                    if self.was_read(address, receipt["id"]):
+                        receipt["mark"] = "Read"
+                        self.save()
+                except OSError:
+                    pass  # the next look
+
+    def receipt(self, address):
+        """What the app shows under the last text of the player: {"key": its answer, "mark"}."""
+        receipt = self.state["receipts"].get(address, {})
+        return {"key": receipt.get("key", ""), "mark": receipt.get("mark", "")}
+
+    def delivered(self, reply, number):
+        self.state["receipts"].pop(reply["to"], None)
+        self.state["receipts"][reply["to"]] = {"key": reply.get("key", ""), "id": number, "mark": "Delivered"}
+        for old in list(self.state["receipts"])[:-MAX_WRITERS]:
+            del self.state["receipts"][old]
+        self.followed = None  # the player may be looking
 
     def asleep(self, reached):
         """The Claude sessions that have closed. VS Code opens some that are never used, and a
@@ -880,7 +924,7 @@ class Relay:
                 continue
             self.state["messages"].remove(msg)
             if body:
-                self.state["replies"].append({"to": msg["from"], "message": msg["id"], "body": body})
+                self.state["replies"].append({"to": msg["from"], "message": msg["id"], "key": msg["id"], "body": body})
             self.save()
 
         self.collect_first(answers)
@@ -893,7 +937,7 @@ class Relay:
             agent = self.agent(key)
             if key not in taken and agent:
                 taken.append(key)
-                self.state["replies"].append({"to": agent["address"], "message": uuid.uuid4().hex[:12],
+                self.state["replies"].append({"to": agent["address"], "message": uuid.uuid4().hex[:12], "key": key,
                                               "body": f"Message from the GTA 6 phone: {text}"})
         if taken != self.state["taken"]:
             self.state["taken"] = taken
@@ -906,6 +950,7 @@ class Relay:
             self.state["replies"].pop(0)
             if sent:
                 print(f"reply delivered to {reply['to']}", flush=True)
+                self.delivered(reply, sent)
             elif reply["to"].startswith("claude:"):
                 if all(held["to"] != reply["to"] for held in self.state["held"]):
                     self.say(reply, "I am asleep. Your message is kept, and I get it when I wake up.")
@@ -929,8 +974,10 @@ class Relay:
         for reply in list(self.state["held"]):
             if reply["to"] in asleep:
                 continue
-            if self.diaulos.send(reply["to"], reply["body"]):
+            sent = self.diaulos.send(reply["to"], reply["body"])
+            if sent:
                 print(f"kept reply delivered to {reply['to']}", flush=True)
+                self.delivered(reply, sent)
             elif time.time() - reply["since"] < HOLD_SECONDS:
                 asleep.add(reply["to"])
                 continue

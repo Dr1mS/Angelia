@@ -653,7 +653,7 @@ local function finish_open_reply(contact, message, text)
         contact.asked[2] = last_id(contact)
         return
     end
-    contact.question = nil
+    contact.question, contact.last_sent = nil, message.id
     contact.handle:send_reply(text)
     remember(contact)
     answer(message, text)
@@ -690,7 +690,7 @@ local function on_reply(contact, reply_id)
     end
     number = tonumber(number)
     if number ~= OPEN_REPLY then
-        contact.question = nil
+        contact.question, contact.last_sent = nil, message.id
         remember(contact)
         answer(message, number)
         return
@@ -856,11 +856,12 @@ local function send_first(agent, text)
     make_room(contact, 1)
     contact.handle:send_reply(text)
     remember(contact)
-    local n = 1
-    while answers[WRITE .. agent.contact.id .. ":" .. n] ~= nil do
-        n = n + 1
+    contact.sent = (contact.sent or 0) + 1
+    while answers[WRITE .. agent.contact.id .. ":" .. contact.sent] ~= nil do
+        contact.sent = contact.sent + 1
     end
-    answers[WRITE .. agent.contact.id .. ":" .. n] = text
+    contact.last_sent = WRITE .. agent.contact.id .. ":" .. contact.sent
+    answers[contact.last_sent] = text
     publish()
 end
 
@@ -1933,10 +1934,23 @@ local function sprites_on_top(agent, stage)
     return works and pet and math.max(most, most - letters_in(status[1]) + 40) or most
 end
 
+-- "Delivered" or "Read", under a text of the player that has no answer yet.
+local function mark_of(agent, bubbles)
+    local contact, receipt = contacts[agent.contact.id], agent.receipt
+    if #bubbles == 0 or not bubbles[#bubbles].mine or receipt == nil or contact.last_sent ~= receipt.key then
+        return ""
+    end
+    return receipt.mark
+end
+
 -- The conversation, from its last text up, while it fits. The rest is a page away: returns how
 -- to get there.
-local function draw_last_texts(bubbles, x, top, w, bottom, left, u)
-    local y = bottom
+local function draw_last_texts(agent, bubbles, x, top, w, bottom, left, u)
+    local y, mark = bottom, mark_of(agent, bubbles)
+    if mark ~= "" then
+        put(mark, x + w - 4 * u, y - 15 * u, 12 * u, mark == "Read" and ACCENT or GREY, { align = "right" })
+        y, left = y - 19 * u, left - letters_in(mark)
+    end
     for i = #bubbles, 1, -1 do
         local bubble = bubbles[i]
         local lines = lines_of(bubble.text, TEXT * u, w * 0.72, true)
@@ -1986,7 +2000,7 @@ local function draw_writing(agent, bubbles, x, top, w, bottom, u)
         local wide = UI.draw.measure(lines[#lines] .. string.match(writing.text, " *$"), TEXT * u)
         UI.draw.rect(math.min(x + 13 * u + wide, x + w - 8 * u), y + h - 24 * u, 1.5 * u, 15 * u, ACCENT)
     end
-    draw_last_texts(bubbles, x, top + 52 * u, w, y - 8 * u, sprites_left() - HINT_SPRITES, u)
+    draw_last_texts(agent, bubbles, x, top + 52 * u, w, y - 8 * u, sprites_left() - HINT_SPRITES, u)
 end
 
 local function draw_talk(agent, x, top, w, bottom, u)
@@ -2058,7 +2072,7 @@ local function draw_talk(agent, x, top, w, bottom, u)
         y = y + h + 6 * u
     end
     app.above = nil
-    local hint = draw_last_texts(bubbles, x, talk_top, w, talk_bottom, left, u)
+    local hint = draw_last_texts(agent, bubbles, x, talk_top, w, talk_bottom, left, u)
     if hint ~= nil then
         put(hint, x + w / 2, talk_top, 13 * u, GREY, { align = "center" })
     end
