@@ -477,6 +477,16 @@ def claude_sessions():
     return found
 
 
+def claude_numbers():
+    """{name: session id} of the Claude Code sessions on this PC."""
+    return {name: session.get("sessionId") for name, session in claude_sessions().items()}
+
+
+def has_journal(number):
+    """Whether something was ever said in that Claude Code session."""
+    return bool(glob.glob(os.path.join(claude_folder(), "projects", "*", glob.escape(str(number)) + ".jsonl")))
+
+
 def claude_status():
     """{name: "busy" or "idle"} of the Claude Code sessions on this PC."""
     return {name: "busy" if session.get("status") == "busy" else "idle" for name, session in claude_sessions().items()}
@@ -681,7 +691,8 @@ class Relay:
         self.archived = ArchivedSessions()
         self.followed = None  # when the work of the agents was last looked at
         self.told = set()  # the agents that know the player is busy
-        self.awake = {}  # {address: project folder} of the Claude sessions seen since the relay started
+        self.numbers, self.has_journal = claude_numbers, has_journal
+        self.seen = {}  # {address: (session id, project folder)} of the Claude sessions since the relay started
         self.retried = None  # when the held answers were last tried
         # "taken": the texts written from the app that are sent, until the game forgets them.
         # "writers": the last agents that wrote to the player.
@@ -738,8 +749,7 @@ class Relay:
                    if a != ADDRESS and (not a.startswith("remote:") or "/" in a)}
         # The Claude app stops a session that has nothing to do, and Diaulos no longer lists it.
         # It comes back with the same address: the player can still write to it.
-        self.awake.update({a: folder for a, (folder, _) in reached.items() if a.startswith("claude:")})
-        reached.update({a: (folder, "no process") for a, folder in self.awake.items() if a not in reached})
+        reached.update(self.asleep(reached))
         archived = self.archived()
         reached = {a: s for a, s in reached.items()
                    if not (a.startswith("claude:") and plain_name(a.partition(":")[2]) in archived)}
@@ -760,6 +770,19 @@ class Relay:
         if agents != self.agents and (follows or self.who(agents) != self.who(self.agents)):
             self.agents = agents
             self.changed = True
+
+    def asleep(self, reached):
+        """The Claude sessions that have closed. VS Code opens some that are never used, and a
+        session gets its name after its first message: neither is one that sleeps."""
+        numbers = self.numbers()
+        for address, (folder, _) in reached.items():
+            number = numbers.get(plain_name(address.partition(":")[2])) if address.startswith("claude:") else None
+            if number:
+                self.seen.pop(address, None)  # the last name of a session comes last
+                self.seen[address] = (number, folder)
+        last = {number: address for address, (number, _) in self.seen.items()}
+        return {address: (self.seen[address][1], "no process") for number, address in last.items()
+                if address not in reached and self.has_journal(number)}
 
     @staticmethod
     def who(agents):

@@ -704,6 +704,14 @@ class Journals(unittest.TestCase):
         archive(json.dumps({"hiddenSessionIds": ["s2"]}))
         self.assertEqual(archive("cut"), {"other"})  # being written: what was read last
 
+    def test_sessions_with_something_said(self):
+        os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
+        self.journal(".claude", "sessions", "1.json", lines=[{"name": "My session", "sessionId": "s1"}])
+        self.assertEqual(relay.claude_numbers(), {"my_session": "s1"})
+        self.assertFalse(relay.has_journal("s1"))
+        self.journal(".claude", "projects", "C--demo", "s1.jsonl", lines=[{"type": "user"}])
+        self.assertTrue(relay.has_journal("s1"))
+
     def test_what_codex_and_antigravity_do(self):
         def codex(name, given):
             self.journal(".codex", "sessions", "2026", "12", "27", "rollout-x-330632d37698.jsonl", lines=[
@@ -724,6 +732,7 @@ class RoundTrip(unittest.TestCase):
         self.vise = FakeVise(self.folder)
         self.lua = self.vise.lua
         self.doing, self.archived = {}, set()
+        self.numbers, self.unused = {"code_dd": "s1", "other_one": "s2"}, set()
         self.addCleanup(setattr, relay, "FOLLOW_SECONDS", relay.FOLLOW_SECONDS)
         relay.FOLLOW_SECONDS = 0
         self.d, self.icons = FakeDiaulos(), {"claude": "claude_1.png", "default": "default_1.png"}
@@ -733,6 +742,7 @@ class RoundTrip(unittest.TestCase):
         r = relay.Relay(self.d, relay.Game(self.vise.scripts, self.icons, AZERTY), os.path.join(self.folder, "state.json"))
         r.background, r.status = (lambda work: work()), lambda: {"code_dd": "busy"}
         r.doing, r.archived = lambda busy: self.doing, lambda: self.archived
+        r.numbers, r.has_journal = lambda: self.numbers, lambda number: number not in self.unused
         return r
 
     def rounds(self, n=3):
@@ -1254,7 +1264,7 @@ class RoundTrip(unittest.TestCase):
         self.lua.run('press("ENTER") press("ENTER") tick(0.02)')
         self.hit(0x41)
         self.d.live.clear()
-        self.r.awake.clear()
+        self.r.seen.clear()
         self.r.listed = None
         self.rounds()
         self.assertIn("No agent is open.", self.lua.value("screen_texts()"))
@@ -1981,6 +1991,29 @@ class RoundTrip(unittest.TestCase):
         self.r.listed = None
         self.rounds()
         self.assertEqual({a["address"]: a["status"] for a in self.r.agents}["claude:other_one"], "asleep")
+
+    def test_names_a_session_no_longer_has(self):
+        """What VS Code does: a session is "project-df" until its first message names it, and
+        another one opens ahead of time and is never used."""
+        def listed():
+            self.r.listed = None
+            self.rounds()
+            return {a["address"]: a["status"] for a in self.r.agents if "code-dd" not in a["address"]}
+        self.d.live = {"claude:code-dd": ("Mnemos", "wakes on message"), "claude:project-df": ("project", "wakes on message"),
+                       "claude:project-13": ("project", "wakes on message")}
+        self.numbers, self.unused = {"code_dd": "s1", "project_df": "s3", "project_13": "s4"}, {"s4"}
+        self.open_app()
+        self.assertEqual(listed(), {"claude:project-df": "idle", "claude:project-13": "idle"})
+        del self.d.live["claude:project-df"], self.d.live["claude:project-13"]
+        self.d.live["claude:My_session"] = ("project", "wakes on message")
+        self.numbers = {"code_dd": "s1", "my_session": "s3"}
+        self.assertEqual(listed(), {"claude:My_session": "idle"})
+        self.archived.add("my_session")
+        self.assertEqual(listed(), {})
+        self.archived.clear()
+        del self.d.live["claude:My_session"]  # closed: it sleeps, under its last name
+        self.numbers = {"code_dd": "s1"}
+        self.assertEqual(listed(), {"claude:My_session": "asleep"})
 
     def test_phone_refuses(self):
         self.lua.run("phone.refuse = true")
